@@ -4,6 +4,7 @@ import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { open, save } from '@tauri-apps/plugin-dialog'
 import { readTextFile, writeTextFile } from '@tauri-apps/plugin-fs'
+import SglConfigDialog from './SglConfigDialog.vue'
 import {
   WIDGET_DEFS,
   PALETTE,
@@ -15,15 +16,43 @@ import {
   collectIconGroups,
   collectUiFontGroups,
   isIconWidget,
+  isCircularWidget,
+  normalizeCircularSize,
+  circularResizeBox,
   iconFontSize,
   iconWidgetChar,
   iconWidgetColor,
+  SGL_FONT_HEIGHTS,
+  checkboxMarkGeometry,
+  ringGeometry,
+  rollerGeometry,
+  arcGeometry,
+  sliderGeometry,
+  progressGeometry,
+  barGeometry,
+  switchGeometry,
+  switchMaxMargin,
+  clampSwitchMargin,
+  normalizeSwitchMargin,
 } from '../utils/sglDesigner'
+import { createConfigItems, buildConfigHeader } from '../utils/sglConfig'
+import {
+  backgroundTargetSize,
+  adaptBackgroundRgba,
+  normalizeBgFitMode,
+  rgbaToRgb565,
+  rgb565ToBase64,
+  base64ToRgb565,
+  rgb565ToPreviewDataUrl,
+  normalizeBackgroundAsset,
+} from '../utils/backgroundImage'
 
 const STORAGE_KEY = 'sglDesignerProject'
 const GRID_STORAGE_KEY = 'sglDesignerGridSize'
 const GRID_SNAP_STORAGE_KEY = 'sglDesignerGridSnap'
 const BOTTOM_HEIGHT_STORAGE_KEY = 'sglDesignerBottomHeight'
+const CUSTOM_ICON_FONTS_KEY = 'sglDesignerCustomIconFonts'
+const BG_STORAGE_KEY = 'sglDesignerBackgroundAsset'
 
 const project = reactive(createProject())
 const canvasRef = ref(null)
@@ -31,7 +60,7 @@ const viewportRef = ref(null)
 const viewport = reactive({ w: 900, h: 600 })
 const selectedId = ref(null)
 const selectedIds = ref([])
-const zoomMode = ref('fit')
+const zoomMode = ref('1')
 const gridEnabled = ref(true)
 const gridSnap = ref(true)
 const gridSize = ref(16)
@@ -48,9 +77,25 @@ const buildLogRef = ref(null)
 const historySteps = ref(0)
 const message = ref(null)
 const busy = ref(false)
-const screenPreset = ref('800x480')
+const screenPreset = ref('320x240')
 const canUndo = ref(false)
 const canRedo = ref(false)
+const showSglConfig = ref(false)
+const sglConfigDialogRef = ref(null)
+
+/* 画布背景图片的 RGB565 像素较大，不放进 project：历史快照、自动保存只存轻量元数据。
+ * 当前资源单独持久化到 BG_STORAGE_KEY，历史里按 id 从内存缓存恢复（最多保留 8 份）。 */
+const BG_ASSET_CACHE_LIMIT = 8
+const BG_SOURCE_CACHE_LIMIT = 3
+const bgAssetCache = new Map()
+const bgPreviewCache = new Map()
+/* 原图 RGBA 只在内存里留几份，用于切换填充方式 / 改画布尺寸时重新高质量适配，
+ * 不写进 localStorage，也不进 .sgld（那里只需要转换后的 RGB565 结果）。 */
+const bgSourceCache = new Map()
+let bgAsset = null
+let bgRefitTimer = null
+const bgPreview = ref('')
+const bgBusy = ref(false)
 
 /* 内置图标字体与图标库 */
 const builtinFonts = ref([])
@@ -62,9 +107,55 @@ const iconGlyphLimit = ref(240)
 const iconDefaultSize = ref(24)
 const iconFontFamilies = reactive({})
 const iconReplaceMode = ref(false)
-const iconDragPayload = ref(null)
 const iconFontPending = new Set()
 const iconGlyphCache = new Map()
+const iconFontBytesCache = new Map()
+const iconFontObjectUrls = reactive({})
+const iconFontFaces = new Map()
+
+/* 用户自己导入的图标字体：只记录本机绝对路径，刷新后依然可用。
+ * file 与 path 都用绝对路径做标识，避免与内置字体的文件名冲突。 */
+function fontLabelFromPath(path) {
+  const base = String(path).split(/[\\/]/).pop() || String(path)
+  return base.replace(/\.[^.]+$/, '') || base
+}
+
+function readCustomIconFonts() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(CUSTOM_ICON_FONTS_KEY) || '[]')
+    if (!Array.isArray(raw)) return []
+    return raw
+      .filter((item) => item && typeof item.path === 'string' && item.path.trim())
+      .map((item) => ({
+        file: item.path,
+        path: item.path,
+        name: String(item.name || fontLabelFromPath(item.path)),
+        custom: true,
+      }))
+  } catch {
+    return []
+  }
+}
+
+const customIconFonts = ref(readCustomIconFonts())
+
+function persistCustomIconFonts() {
+  try {
+    const list = customIconFonts.value.map((font) => ({ name: font.name, path: font.path }))
+    localStorage.setItem(CUSTOM_ICON_FONTS_KEY, JSON.stringify(list))
+  } catch (err) {
+    console.warn('保存自定义图标字体失败', err)
+  }
+}
+
+const currentCustomFont = computed(
+  () => customIconFonts.value.find((font) => font.file === iconFontFile.value) || null,
+)
+
+/* 本地系统字体的画布预览：symbol -> 通过 FontFace 注册出来的 CSS family */
+const uiFontFamilies = reactive({})
+const uiFontPending = new Set()
+const uiFontFailed = new Set()
 
 let messageTimer = null
 let saveTimer = null
@@ -76,9 +167,13 @@ let history = []
 let historyIndex = -1
 let dragState = null
 let resizeObserver = null
+/* 组件库 / 资源库的指针拖拽状态（不依赖 HTML5 DnD，兼容 Tauri WebView2） */
+let paletteDragState = null
+let paletteGhost = null
+let suppressPaletteClick = false
 
-const PRIMARY_WIDGETS = PALETTE.filter((type) => !['slider', 'progress', 'bar', 'arc'].includes(type))
-const VISUAL_WIDGETS = ['slider', 'progress', 'bar', 'arc']
+const VISUAL_WIDGETS = ['slider', 'progress', 'bar', 'arc', 'ring']
+const PRIMARY_WIDGETS = PALETTE.filter((type) => !VISUAL_WIDGETS.includes(type))
 
 const generatedCode = computed(() => generateC(project))
 const selectedWidget = computed(() => project.widgets.find((w) => w.id === selectedId.value) || null)
@@ -159,7 +254,12 @@ const scale = computed(() => {
 const canvasStyle = computed(() => ({
   width: `${project.width}px`,
   height: `${project.height}px`,
-  background: project.bgColor,
+  // 预览图由转换后的 RGB565 反解码生成，与仿真/目标板看到的是同一份像素
+  backgroundColor: project.bgColor,
+  backgroundImage: bgPreview.value ? `url("${bgPreview.value}")` : 'none',
+  backgroundSize: '100% 100%',
+  backgroundRepeat: 'no-repeat',
+  backgroundPosition: 'center',
   transform: `scale(${scale.value})`,
 }))
 
@@ -209,6 +309,11 @@ function scheduleHistory() {
 function applySnapshot(text) {
   try {
     replaceProject(JSON.parse(text))
+    // 背景图数据不在历史快照里，按 id 从内存缓存切回对应的那一份
+    const id = String(project.bgImage?.id || '')
+    const cached = id ? bgAssetCache.get(id) || null : null
+    activateBgAsset(cached)
+    if (id && !cached) project.bgImage = null
     selectedIds.value = selectedIds.value.filter((id) => project.widgets.some((w) => w.id === id))
     if (!selectedIds.value.includes(selectedId.value)) {
       selectedId.value = selectedIds.value[0] || null
@@ -262,6 +367,10 @@ function normalizeProject(data) {
             if (merged.type === 'label' && merged.iconFontFile && !merged.text && Number(merged.iconCode) > 0) {
               merged.text = String.fromCodePoint(Number(merged.iconCode))
             }
+            // 旧设计稿里可能存在椭圆，导入 / 恢复历史时统一修正为正圆
+            normalizeCircularSize(merged)
+            // 旧设计稿的开关没有 margin，或高度变小后 margin 越界，都要收回合法范围
+            normalizeSwitchMargin(merged)
             return merged
           })
       : [],
@@ -277,13 +386,28 @@ function normalizeProject(data) {
           }))
       : [],
   }
-  next.width = clampNumber(next.width, 64, 4096, 800)
-  next.height = clampNumber(next.height, 64, 4096, 480)
+  next.width = clampNumber(next.width, 64, 4096, 320)
+  next.height = clampNumber(next.height, 64, 4096, 240)
   if (!next.bgColor) next.bgColor = '#101118'
+  next.bgFitMode = normalizeBgFitMode(data?.bgFitMode)
+  const bg = data?.bgImage
+  next.bgImage = bg && typeof bg === 'object' && bg.id
+    ? {
+        id: String(bg.id),
+        name: String(bg.name || '背景图片'),
+        width: clampNumber(bg.width, 1, 8191, next.width),
+        height: clampNumber(bg.height, 1, 8191, next.height),
+      }
+    : null
   return next
 }
 
 function replaceProject(data) {
+  // 导入 / 新建 / 撤销会整体换掉工程，取消还没执行的背景图重算，避免覆盖新资源
+  if (bgRefitTimer) {
+    clearTimeout(bgRefitTimer)
+    bgRefitTimer = null
+  }
   const next = normalizeProject(data)
   Object.keys(project).forEach((key) => delete project[key])
   Object.assign(project, next)
@@ -298,11 +422,232 @@ function loadSaved() {
   } catch (err) {
     console.warn('读取本地设计稿失败', err)
   }
+  restoreBgAssetFromStorage()
 }
 
 function syncScreenPreset() {
   const matched = SCREEN_PRESETS.find((p) => p.width === project.width && p.height === project.height)
   screenPreset.value = matched ? `${matched.width}x${matched.height}` : 'custom'
+}
+
+/* ---------------- 画布背景图片 ----------------
+ * 选图时把「整张原图」按画布尺寸做 Lanczos3 高质量缩放后转成 RGB565 小端字节，
+ * 默认拉伸铺满整个屏幕；也可切换为等比铺满后居中裁剪。画布预览、仿真、导出的
+ * C 代码都用这一份数据，因此三者一致；SGL 侧用 sgl_page_set_pixmap 绘制整屏，
+ * 目标板无需运行时缩放。
+ */
+
+const BG_IMAGE_MIME = {
+  png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg',
+  bmp: 'image/bmp', webp: 'image/webp', gif: 'image/gif',
+}
+
+function activateBgAsset(asset, persist = true) {
+  bgAsset = asset || null
+  if (!bgAsset) {
+    bgPreview.value = ''
+  } else {
+    // 资源记录的是实际生成它时用的填充方式，UI 显示必须跟真实像素一致
+    project.bgFitMode = normalizeBgFitMode(bgAsset.mode)
+    bgAssetCache.set(bgAsset.id, bgAsset)
+    while (bgAssetCache.size > BG_ASSET_CACHE_LIMIT) {
+      const oldest = bgAssetCache.keys().next().value
+      if (oldest === bgAsset.id) break
+      bgAssetCache.delete(oldest)
+      bgPreviewCache.delete(oldest)
+      bgSourceCache.delete(oldest)
+    }
+    if (bgPreviewCache.has(bgAsset.id)) {
+      bgPreview.value = bgPreviewCache.get(bgAsset.id)
+    } else {
+      try {
+        bgPreview.value = rgb565ToPreviewDataUrl(
+          base64ToRgb565(bgAsset.pixels), bgAsset.width, bgAsset.height,
+        )
+        bgPreviewCache.set(bgAsset.id, bgPreview.value)
+      } catch (err) {
+        console.warn('生成背景图预览失败', err)
+        bgPreview.value = ''
+      }
+    }
+  }
+  if (!persist) return
+  try {
+    if (bgAsset) localStorage.setItem(BG_STORAGE_KEY, JSON.stringify(bgAsset))
+    else localStorage.removeItem(BG_STORAGE_KEY)
+  } catch (err) {
+    console.warn('保存背景图片失败', err)
+    setMessage('背景图片太大，无法写入本地缓存，请立即保存设计稿文件（.sgld 会包含图片数据）', 'error')
+  }
+}
+
+function restoreBgAssetFromStorage() {
+  let stored = null
+  try {
+    stored = normalizeBackgroundAsset(JSON.parse(localStorage.getItem(BG_STORAGE_KEY) || 'null'))
+  } catch {
+    stored = null
+  }
+  const wantedId = String(project.bgImage?.id || '')
+  const usable = stored && (!wantedId || stored.id === wantedId) ? stored : null
+  const asset = usable || (wantedId ? bgAssetCache.get(wantedId) || null : null)
+  if (asset) {
+    activateBgAsset(asset, false)
+    project.bgImage = {
+      id: asset.id, name: asset.name, width: asset.width, height: asset.height,
+    }
+  } else {
+    activateBgAsset(null, false)
+    if (wantedId) {
+      project.bgImage = null
+      setMessage('背景图片数据未找到，请重新选择图片', 'error')
+    }
+  }
+}
+
+function newBgAssetId() {
+  return `bg${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`
+}
+
+/** 把缓存的原图按当前画布尺寸、背景色和填充方式重新适配成 RGB565 资源。 */
+function buildBgAsset(source, mode) {
+  const target = backgroundTargetSize(project.width, project.height)
+  const fitted = adaptBackgroundRgba(
+    source.rgba, source.width, source.height, target.width, target.height, mode,
+  )
+  const rgb565 = rgbaToRgb565(fitted, target.width, target.height, project.bgColor)
+  return {
+    id: newBgAssetId(),
+    name: source.name,
+    width: target.width,
+    height: target.height,
+    mode: normalizeBgFitMode(mode),
+    pixels: rgb565ToBase64(rgb565),
+  }
+}
+
+function cacheBgSource(id, source) {
+  bgSourceCache.set(id, source)
+  while (bgSourceCache.size > BG_SOURCE_CACHE_LIMIT) {
+    const oldest = bgSourceCache.keys().next().value
+    if (oldest === id) break
+    bgSourceCache.delete(oldest)
+  }
+}
+
+/** 复用原图缓存重新转换；不写历史快照，历史只记录资源 id 与填充方式。 */
+function rebuildBackground(mode = project.bgFitMode) {
+  const currentId = String(project.bgImage?.id || '')
+  const source = currentId ? bgSourceCache.get(currentId) : null
+  if (!source) return false
+  const asset = buildBgAsset(source, mode)
+  cacheBgSource(asset.id, source)
+  project.bgImage = {
+    id: asset.id, name: asset.name, width: asset.width, height: asset.height,
+  }
+  activateBgAsset(asset)
+  return true
+}
+
+async function onBgFitModeChange(event) {
+  const mode = normalizeBgFitMode(event.target.value)
+  if (!project.bgImage) {
+    project.bgFitMode = mode
+    return
+  }
+  if (mode === normalizeBgFitMode(bgAsset?.mode)) return
+  bgBusy.value = true
+  await nextTick()
+  try {
+    if (!rebuildBackground(mode)) {
+      activateBgAsset(bgAsset) // 回滚下拉框到这份资源实际使用的模式
+      setMessage('原图缓存已失效，请重新选择图片以切换填充方式', 'error')
+      return
+    }
+    pushHistory()
+    setMessage(mode === 'cover' ? '已切换为等比裁剪铺满' : '已切换为整图拉伸铺满', 'success')
+  } finally {
+    bgBusy.value = false
+  }
+}
+
+/* 画布尺寸或背景色变化后，用原图重新做一次高质量适配，保证始终整屏铺满。 */
+watch(
+  () => [project.width, project.height, project.bgColor],
+  () => {
+    if (!project.bgImage) return
+    if (bgRefitTimer) clearTimeout(bgRefitTimer)
+    bgRefitTimer = setTimeout(() => rebuildBackground(), 400)
+  },
+)
+
+async function chooseBackgroundImage() {
+  if (bgBusy.value) return
+  let objectUrl = ''
+  try {
+    const selected = await open({
+      title: '选择画布背景图片',
+      multiple: false,
+      filters: [{ name: '图片', extensions: ['png', 'jpg', 'jpeg', 'bmp', 'webp', 'gif'] }],
+    })
+    if (!selected) return
+    const path = Array.isArray(selected) ? selected[0] : selected
+    bgBusy.value = true
+    await nextTick() // 让「处理中」状态先渲染出来，大图缩放会占住主线程
+    const base64 = await invoke('read_file_as_base64', { path })
+    const ext = String(path).split('.').pop().toLowerCase()
+    objectUrl = URL.createObjectURL(new Blob([base64ToBytes(base64)], {
+      type: BG_IMAGE_MIME[ext] || 'image/png',
+    }))
+    const image = new Image()
+    image.src = objectUrl
+    await image.decode()
+    const srcCanvas = document.createElement('canvas')
+    srcCanvas.width = image.naturalWidth
+    srcCanvas.height = image.naturalHeight
+    const ctx = srcCanvas.getContext('2d', { willReadFrequently: true })
+    if (!ctx || !srcCanvas.width || !srcCanvas.height) throw new Error('无法读取图片尺寸')
+    ctx.drawImage(image, 0, 0)
+    const source = {
+      rgba: ctx.getImageData(0, 0, srcCanvas.width, srcCanvas.height).data,
+      width: srcCanvas.width,
+      height: srcCanvas.height,
+      name: String(path).split(/[\\/]/).pop() || '背景图片',
+    }
+    const target = backgroundTargetSize(project.width, project.height)
+    const asset = buildBgAsset(source, project.bgFitMode)
+    cacheBgSource(asset.id, source)
+    project.bgImage = {
+      id: asset.id, name: asset.name, width: asset.width, height: asset.height,
+    }
+    activateBgAsset(asset)
+    pushHistory()
+    const hint = target.downscaled ? '（画布较大，已按比例缩到上限）' : ''
+    setMessage(`背景图片已设置：${asset.name} · ${asset.width}×${asset.height} RGB565${hint}`, 'success')
+  } catch (err) {
+    setMessage(`设置背景图片失败：${err}`, 'error')
+  } finally {
+    if (objectUrl) URL.revokeObjectURL(objectUrl)
+    bgBusy.value = false
+  }
+}
+
+function clearBackgroundImage() {
+  const id = String(project.bgImage?.id || '')
+  if (id) bgSourceCache.delete(id)
+  project.bgImage = null
+  activateBgAsset(null)
+  pushHistory()
+  setMessage('已清除画布背景图片', 'success')
+}
+
+/** 仿真 / 导出 C 时把 RGB565 数据交给 Rust 生成 designer_bg_image.c */
+function backgroundPayload() {
+  if (!project.bgImage) return null
+  if (!bgAsset || bgAsset.id !== project.bgImage.id) {
+    throw new Error('背景图片数据缺失，请重新选择图片后再运行或导出')
+  }
+  return { width: bgAsset.width, height: bgAsset.height, pixels: bgAsset.pixels }
 }
 
 function applyScreenPreset() {
@@ -315,7 +660,7 @@ function applyScreenPreset() {
 }
 
 function setScreenDimension(key, value) {
-  const size = clampNumber(value, 64, 4096, key === 'width' ? 800 : 480)
+  const size = clampNumber(value, 64, 4096, key === 'width' ? 320 : 240)
   project[key] = size
   clampWidgetsToScreen()
   syncScreenPreset()
@@ -359,6 +704,29 @@ function rgba(hex, alpha) {
   return `rgba(${r}, ${g}, ${b}, ${alpha})`
 }
 
+/* 按 t（0 = a，1 = b）混合两个 #RRGGBB 颜色 */
+function mixHexColor(a, b, t) {
+  const ca = hexToRgb(a)
+  const cb = hexToRgb(b)
+  const mix = (x, y) => Math.round(x + (y - x) * t)
+  return `rgb(${mix(ca.r, cb.r)}, ${mix(ca.g, cb.g)}, ${mix(ca.b, cb.b)})`
+}
+
+/**
+ * LED 画布预览：复现 SGL sgl_led_construct_cb 的发光球效果。
+ * SGL 内部按 (d/r)^4 把中心色混合到 bg_color，中心保持纯亮色、边缘迅速变暗；
+ * 用 closest-side 让渐变 100% 正好落在圆的边界上（默认 farthest-corner 会偏亮）。
+ */
+function ledBackground(widget) {
+  const core = widget.status ? (widget.onColor || '#00e676') : (widget.offColor || '#1b3d24')
+  const edge = widget.bgColor || '#000000'
+  const stops = [
+    [0, 0], [38, 0], [50, 0.04], [62, 0.14], [75, 0.31], [87, 0.60], [100, 1],
+  ]
+  const gradient = stops.map(([pos, t]) => `${mixHexColor(core, edge, t)} ${pos}%`).join(', ')
+  return `radial-gradient(circle closest-side at 50% 50%, ${gradient})`
+}
+
 function customFont(font) {
   return (project.fonts || []).find((item) => item.symbol === font) || null
 }
@@ -369,9 +737,106 @@ function fontPx(font) {
   return { consolas14: 14, consolas23: 23, consolas24: 24, consolas32: 32, song23: 23 }[font] || 24
 }
 
+/* SGL 的复选框完全按字体高度画：icon 边长 = sgl_font_get_height(font)，
+ * 圆角 = box_w / 4（与 widget.radius 无关，sgl_checkbox_set_radius 只改对象焦点框）。 */
+function checkBoxSize(widget) {
+  const font = widget?.font
+  const item = customFont(font)
+  if (item) return clampNumber(item.size, 8, 128, 24)
+  return SGL_FONT_HEIGHTS[font] || fontPx(font)
+}
+
+function checkMark(widget) {
+  return checkboxMarkGeometry(checkBoxSize(widget))
+}
+
+/* 开关画布完全按 sgl_switch_construct_cb 的几何绘制：外框可带边框、滑块是圆角矩形
+ * （不一定是正圆），正负 margin 分别缩小滑块 / 缩小外框。 */
+function switchBodyStyle(widget) {
+  const { body } = switchGeometry(widget)
+  return {
+    left: `${body.left}px`,
+    top: `${body.top}px`,
+    width: `${body.width}px`,
+    height: `${body.height}px`,
+    borderRadius: `${body.radius}px`,
+    background: body.background,
+    border: body.border > 0 ? `${body.border}px solid ${body.borderColor}` : 'none',
+  }
+}
+
+function switchKnobStyle(widget) {
+  const { knob } = switchGeometry(widget)
+  return {
+    left: `${knob.left}px`,
+    top: `${knob.top}px`,
+    width: `${knob.size}px`,
+    height: `${knob.size}px`,
+    borderRadius: `${knob.radius}px`,
+    background: knob.background,
+  }
+}
+
+// SGL 内置字体是 4bpp 点阵（sgl_src/fonts/*.c），没有对应的 TTF 可供 WebView 加载，
+// 画布只能用同族的矢量字体近似；song23 是中文宋体点阵，绝不能按 Consolas 等宽显示。
+const BUILTIN_FONT_FAMILIES = {
+  consolas14: 'Consolas, "Courier New", monospace',
+  consolas23: 'Consolas, "Courier New", monospace',
+  consolas24: 'Consolas, "Courier New", monospace',
+  consolas32: 'Consolas, "Courier New", monospace',
+  song23: '"SimSun", "宋体", "Songti SC", "Noto Serif CJK SC", serif',
+}
+
 function fontFamily(font) {
   const item = customFont(font)
-  return item ? `"${item.name}", sans-serif` : 'Consolas, "Courier New", monospace'
+  if (item) {
+    if (uiFontFamilies[font]) return uiFontFamilies[font]
+    // FontFace 加载失败时的兜底：Rust 拼出的 name 带 Bold/Medium 等样式名，
+    // CSS 一般匹配不到，再补一个去掉样式名的家族名提高命中率。
+    const name = String(item.name || '').trim()
+    const family = name
+      .replace(/\s+(Bold|Italic|Oblique|Medium|Light|SemiBold|Regular|Black|Thin|ExtraBold|粗体|斜体|细体|中等|常规|加粗)$/i, '')
+      .trim()
+    return family && family !== name
+      ? `"${name}", "${family}", sans-serif`
+      : `"${name}", sans-serif`
+  }
+  return BUILTIN_FONT_FAMILIES[font] || 'Consolas, "Courier New", monospace'
+}
+
+function uiFaceFamily(symbol) {
+  return `sglUiFont_${String(symbol).replace(/[^a-zA-Z0-9_]/g, '_')}`
+}
+
+/**
+ * 把 sgl_font_conv 实际使用的那一份字体文件注册进 WebView。
+ * 之前靠 CSS 字体名去系统里匹配：Rust 拼出的 name 可能带 Bold/Medium 等样式名，
+ * CSS 往往匹配不上而回退 sans-serif，导致画布显示的完全不是选中的字体。
+ */
+async function registerUiFont(font) {
+  const symbol = font?.symbol
+  if (!symbol || !font.path || uiFontFamilies[symbol] || uiFontPending.has(symbol) || uiFontFailed.has(symbol)) return
+  uiFontPending.add(symbol)
+  try {
+    const base64 = await invoke('read_file_as_base64', { path: font.path })
+    const bytes = base64ToBytes(base64)
+    const ext = String(font.path).split(/[\\/]/).pop().split('.').pop().toLowerCase()
+    const mime = ext === 'otf' || ext === 'otc' ? 'font/otf' : 'font/ttf'
+    const url = URL.createObjectURL(new Blob([bytes], { type: mime }))
+    const face = new FontFace(uiFaceFamily(symbol), `url(${url})`)
+    await face.load()
+    document.fonts.add(face)
+    uiFontFamilies[symbol] = uiFaceFamily(symbol)
+  } catch (err) {
+    console.warn('加载系统字体预览失败，回退到字体名', symbol, err)
+    uiFontFailed.add(symbol)
+  } finally {
+    uiFontPending.delete(symbol)
+  }
+}
+
+function ensureUiFonts() {
+  ;(project.fonts || []).forEach((font) => registerUiFont(font))
 }
 
 async function loadSystemFonts() {
@@ -412,7 +877,7 @@ function addSystemFont() {
 
 function applySystemFont(font) {
   const widget = selectedWidget.value
-  if (!widget || !['label', 'button', 'checkbox', 'textbox'].includes(widget.type) || isIconWidget(widget)) {
+  if (!widget || !['label', 'button', 'checkbox', 'textbox', 'roller'].includes(widget.type) || isIconWidget(widget)) {
     setMessage('请先选择一个文本控件', 'error')
     return
   }
@@ -438,13 +903,16 @@ function alignFlex(align) {
   return 'flex-start'
 }
 
-function widgetBoxStyle(widget) {
+function widgetBoxStyle(widget, index = 0) {
   const extra = widget.type === 'line' ? 6 : 0
   return {
     left: `${widget.x}px`,
     top: `${widget.y}px`,
     width: `${Math.max(1, widget.w)}px`,
     height: `${Math.max(1, widget.h + extra)}px`,
+    // SGL 按创建顺序绘制：先创建的在底层，后创建的覆盖在上面。
+    // 画布必须照此设置层级，不能让“选中”状态临时把控件提到最前。
+    zIndex: index + 1,
   }
 }
 
@@ -457,42 +925,196 @@ function widgetInnerStyle(widget) {
 
 /* ---------------- 预览辅助 ---------------- */
 
-function arcSpan(widget) {
-  const start = Number(widget.startAngle) || 0
-  const end = Number(widget.endAngle) || 0
-  let span = end - start
-  if (span <= 0) span += 360
-  return Math.min(100, (span / 360) * 100)
+/* 圆弧画布预览完全复用 C 导出的半径/模式几何：
+ * ring 系列才画 bgColor 整圆轨道；smooth 系列端点用 round，其余用 butt（直角）。 */
+function arcTrackStyle(widget) {
+  const g = arcGeometry(widget)
+  return {
+    cx: g.cx,
+    cy: g.cy,
+    r: g.mid,
+    stroke: g.bgColor,
+    'stroke-width': g.strokeWidth,
+  }
 }
 
-function arcOffset(widget) {
-  const start = Number(widget.startAngle) || 0
-  return (start / 360) * 100
+function arcValueStyle(widget) {
+  const g = arcGeometry(widget)
+  return {
+    cx: g.cx,
+    cy: g.cy,
+    r: g.mid,
+    stroke: g.color,
+    'stroke-width': g.strokeWidth,
+    'stroke-dasharray': g.dashArray,
+    'stroke-dashoffset': g.dashOffset,
+    'stroke-linecap': g.isSmooth ? 'round' : 'butt',
+  }
+}
+
+/* 圆环画布按 sgl_draw_fill_ring 的像素中心与内外半径绘制。
+ * SGL 外缘半径 = outer，内缘 = outer - width，正好对应一条 stroke。 */
+function ringStyle(widget) {
+  const g = ringGeometry(widget)
+  return {
+    cx: g.cx,
+    cy: g.cy,
+    r: g.r,
+    stroke: g.color,
+    'stroke-width': g.width,
+    opacity: g.alpha / 255,
+  }
+}
+
+/* 滚轮：背景边框、居中选中带、逐行文字都直接取 rollerGeometry 的 C 公式结果。 */
+function rollerBoxStyle(widget) {
+  const g = rollerGeometry(widget, project.fonts)
+  return {
+    background: g.bgColor,
+    border: `${g.border}px solid ${g.borderColor}`,
+    borderRadius: `${g.radius}px`,
+    opacity: g.alpha / 255,
+    '--text-family': fontFamily(widget.font),
+  }
+}
+
+function rollerBandStyle(widget) {
+  const g = rollerGeometry(widget, project.fonts)
+  // 绝对定位的包含块是 padding box，已经位于边框内侧；SGL 的 band_area 也是 coords + border
+  return {
+    top: `${g.bandTop}px`,
+    left: '0',
+    right: '0',
+    height: `${g.itemHeight}px`,
+    background: g.selectedColor,
+  }
+}
+
+function rollerRows(widget) {
+  const g = rollerGeometry(widget, project.fonts)
+  if (!g.items.length) return []
+  // band_y1 + (j - selected) * item_h；把可见范围外的行也算出来，靠父元素 overflow 裁掉
+  const span = Math.ceil(g.h / g.itemHeight) + 2
+  const rows = []
+  for (let delta = -span; delta <= span; delta++) {
+    const top = g.bandTop + delta * g.itemHeight
+    if (top > g.h - 1 || top + g.itemHeight < 0) continue
+    const index = g.selectedIndex + delta
+    let itemIndex = index
+    if (itemIndex < 0 || itemIndex >= g.items.length) {
+      if (!g.infinite) continue
+      itemIndex = ((index % g.items.length) + g.items.length) % g.items.length
+    }
+    rows.push({
+      key: `${index}-${itemIndex}`,
+      text: g.items[itemIndex],
+      style: {
+        top: `${top}px`,
+        height: `${g.itemHeight}px`,
+        lineHeight: `${g.itemHeight}px`,
+        fontSize: `${fontPx(widget.font)}px`,
+        color: g.color,
+      },
+    })
+  }
+  return rows
+}
+
+/* 滑块画布完全按 sgl_slider_construct_cb 的几何绘制：轨道按 thickness 居中、
+ * 两端让出 knob_r+1、填充与轨道共用同一个带圆角的轨道矩形（SGL 用 desc_area 裁剪），
+ * 滑块是直径 2*knob_r 的圆，位置由 fill_pos 而非 value% 决定。 */
+function sliderBarStyle(widget) {
+  const g = sliderGeometry(widget)
+  return {
+    left: `${g.bar.left}px`,
+    top: `${g.bar.top}px`,
+    width: `${g.bar.width}px`,
+    height: `${g.bar.height}px`,
+    borderRadius: `${g.bar.radius}px`,
+  }
 }
 
 function sliderFillStyle(widget) {
-  const value = Math.min(100, Math.max(0, Number(widget.value) || 0))
-  if (widget.direct === 'vertical') {
-    return { background: widget.fillColor, height: `${value}%`, width: '100%', bottom: '0', left: '0', top: 'auto', position: 'absolute', borderRadius: '100px' }
+  const g = sliderGeometry(widget)
+  if (g.direct === 'vertical') {
+    // SGL 垂直滑块：fill 在下方，从 fill_pos+1 到轨道底部
+    return { background: g.fillColor, left: '0', right: '0', bottom: '0', height: `${g.fillLength}px` }
   }
-  return { background: widget.fillColor, width: `${value}%`, height: '100%', left: '0', top: '0', position: 'absolute', borderRadius: '100px' }
+  // 水平：fill 在左侧，从轨道起点到 fill_pos-1
+  return { background: g.fillColor, left: '0', top: '0', bottom: '0', width: `${g.fillLength}px` }
 }
 
 function sliderKnobStyle(widget) {
-  const value = Math.min(100, Math.max(0, Number(widget.value) || 0))
-  const size = Math.max(8, Number(widget.thickness) + 8)
-  if (widget.direct === 'vertical') {
-    return { background: widget.knobColor, width: `${size}px`, height: `${size}px`, left: '50%', top: `${100 - value}%`, marginLeft: `${-size / 2}px`, marginTop: `${-size / 2}px` }
+  const g = sliderGeometry(widget)
+  return {
+    background: g.knobColor,
+    left: `${g.knob.left}px`,
+    top: `${g.knob.top}px`,
+    width: `${g.knob.size}px`,
+    height: `${g.knob.size}px`,
   }
-  return { background: widget.knobColor, width: `${size}px`, height: `${size}px`, left: `${value}%`, top: '50%', marginLeft: `${-size / 2}px`, marginTop: `${-size / 2}px` }
+}
+
+/* 进度条画布完全按 sgl_progress_construct_cb 绘制：轨道圆角按固定后的 radius，
+ * 填充是 4px 条宽 + 4px 步进（闭区间共 5px 实色、3px 透明）的竖条，受 knob 区域裁剪。 */
+function progressTrackStyle(widget) {
+  const g = progressGeometry(widget)
+  return {
+    background: g.trackColor,
+    border: `${g.borderWidth}px solid ${g.borderColor}`,
+    borderRadius: `${g.objRadius}px`,
+  }
+}
+
+function progressFillStyle(widget) {
+  const g = progressGeometry(widget)
+  return {
+    // 绝对定位以 padding box 为原点，需扣掉轨道边框宽度才能落到 C 的控件坐标
+    left: `${g.left - g.borderWidth}px`,
+    top: `${g.top - g.borderWidth}px`,
+    width: `${g.width}px`,
+    height: `${g.height}px`,
+    // 用「一个周期」的小背景图平铺，background-position 才能精确对齐 C 的首条起点；
+    // repeating-linear-gradient 在 background-size:auto 时铺满整个元素，偏移会失真。
+    backgroundImage: `linear-gradient(90deg, ${g.fillColor} 0 ${g.stripeWidth}px, transparent ${g.stripeWidth}px ${g.stripePeriod}px)`,
+    backgroundSize: `${g.stripePeriod}px 100%`,
+    backgroundRepeat: 'repeat',
+    backgroundPosition: `${g.stripeOffset}px 0`,
+    borderRadius: g.fillRadius ? `${g.fillRadius}px` : '0',
+  }
+}
+
+/* 条形进度按 sgl_bar_construct_cb 绘制：fill 与 track 共用同一个带圆角的矩形，
+ * 分割边是直边；SGL 默认 2px 黑边，圆角按控件短边收敛。 */
+function barTrackStyle(widget) {
+  const g = barGeometry(widget)
+  return {
+    background: g.trackColor,
+    border: `${g.borderWidth}px solid #000000`,
+    borderRadius: `${g.objRadius}px`,
+  }
 }
 
 function barFillStyle(widget) {
-  const value = Math.min(100, Math.max(0, Number(widget.value) || 0))
-  if (widget.direct === 'vertical') {
-    return { background: widget.fillColor, height: `${value}%`, width: '100%', bottom: '0', left: '0', borderRadius: '100px' }
+  const g = barGeometry(widget)
+  if (g.vertical) {
+    return {
+      background: g.fillColor,
+      left: '0',
+      right: '0',
+      top: `${Math.max(0, g.fillStart - g.border)}px`,
+      height: `${g.fillLength}px`,
+      borderRadius: `0 0 ${g.innerRadius}px ${g.innerRadius}px`,
+    }
   }
-  return { background: widget.fillColor, width: `${value}%`, height: '100%', left: '0', top: '0', borderRadius: '100px' }
+  return {
+    background: g.fillColor,
+    left: '0',
+    top: '0',
+    bottom: '0',
+    width: `${g.fillLength}px`,
+    borderRadius: `${g.innerRadius}px 0 0 ${g.innerRadius}px`,
+  }
 }
 
 /* ---------------- 选择 / 拖拽 / 缩放 ---------------- */
@@ -542,6 +1164,16 @@ function selectWidget(id, event) {
 function clearSelection() {
   selectedId.value = null
   selectedIds.value = []
+}
+
+/* 选中画布上的全部控件（含隐藏控件），供 Ctrl / Cmd + A 与「编辑」菜单调用 */
+function selectAllWidgets() {
+  selectedIds.value = project.widgets.map((widget) => widget.id)
+  // 保留已有主选中项，便于右侧检查器继续显示同一个控件；没有则取第一个
+  if (!selectedIds.value.includes(selectedId.value)) {
+    selectedId.value = selectedIds.value[0] || null
+  }
+  if (selectedId.value) activeTab.value = 'inspect'
 }
 
 function startDrag(event, widget, handle) {
@@ -615,10 +1247,27 @@ function onDragMove(event) {
   top = clamp(top, 0, project.height - Math.max(1, minH))
   bottom = clamp(bottom, top + minH, project.height)
 
+  if (isCircularWidget(widget)) {
+    // 正圆控件等比缩放：单边手柄也只改变直径，不会产生椭圆
+    const box = circularResizeBox(
+      { left, top, right, bottom },
+      dragState.handle,
+      orig,
+      { width: project.width, height: project.height },
+      Math.max(1, minH),
+    )
+    left = box.left
+    top = box.top
+    right = box.right
+    bottom = box.bottom
+  }
+
   widget.x = left
   widget.y = top
   widget.w = Math.max(1, right - left)
   widget.h = Math.max(minH, bottom - top)
+  if (isCircularWidget(widget)) normalizeCircularSize(widget)
+  normalizeSwitchMargin(widget)
 }
 
 function snapWidgetToGrid(widget, snapSize = true) {
@@ -632,8 +1281,15 @@ function snapWidgetToGrid(widget, snapSize = true) {
   }
   width = Math.min(width, project.width)
   height = Math.min(height, project.height)
+  if (isCircularWidget(widget)) {
+    // 画布宽高不同时，上面的分别裁剪可能把圆变成椭圆，这里重新统一直径
+    width = Math.min(width, height)
+    height = width
+  }
   widget.w = width
   widget.h = height
+  if (isCircularWidget(widget)) normalizeCircularSize(widget)
+  normalizeSwitchMargin(widget)
   widget.x = clamp(Math.round(widget.x / grid) * grid, 0, Math.max(0, project.width - Math.max(1, width)))
   widget.y = clamp(Math.round(widget.y / grid) * grid, 0, Math.max(0, project.height - Math.max(1, height)))
 }
@@ -690,42 +1346,157 @@ function onCanvasMouseMove(event) {
   mousePos.y = Math.round((event.clientY - rect.top) / scale.value)
 }
 
-/* ---------------- 拖入新组件 ---------------- */
+/* ---------------- 拖入新组件（鼠标拖拽，兼容 Tauri WebView2） ---------------- */
 
-function onPaletteDragStart(event, type) {
-  event.dataTransfer.effectAllowed = 'copy'
-  event.dataTransfer.setData('text/sgl-widget', type)
-  event.dataTransfer.setData('text/plain', type)
+function startWidgetDrag(event, type) {
+  startPaletteDrag(event, { kind: 'widget', type, label: WIDGET_DEFS[type]?.name || type })
 }
 
-function onCanvasDrop(event) {
-  const rect = canvasRef.value.getBoundingClientRect()
-  const x = (event.clientX - rect.left) / scale.value
-  const y = (event.clientY - rect.top) / scale.value
-
-  let icon = iconDragPayload.value
-  const raw = event.dataTransfer.getData('text/sgl-icon')
-  if (raw) {
-    try {
-      icon = JSON.parse(raw)
-    } catch {
-      icon = iconDragPayload.value
-    }
-  }
-  if (icon) {
-    iconDragPayload.value = null
-    createIconWidget(
-      { file: icon.file, name: icon.name, path: icon.path },
-      { code: icon.code, char: icon.char, name: icon.glyphName },
-      x,
-      y,
-    )
+function startIconDrag(event, glyph) {
+  const font = builtinFonts.value.find((item) => item.file === iconFontFile.value)
+  if (!font) {
+    setMessage('请先选择图标字体', 'error')
     return
   }
+  startPaletteDrag(event, {
+    kind: 'icon',
+    glyph,
+    icon: {
+      file: font.file,
+      name: font.name,
+      path: font.path,
+      code: glyph.code,
+      char: glyph.char,
+      glyphName: glyph.name,
+    },
+    label: `${glyph.name}  U+${glyph.code.toString(16).toUpperCase()}`,
+  })
+}
 
-  const type = event.dataTransfer.getData('text/sgl-widget') || event.dataTransfer.getData('text/plain')
-  if (!type || !WIDGET_DEFS[type]) return
-  addWidget(type, x, y)
+function startPaletteDrag(event, payload) {
+  if (event.button !== 0 || busy.value) return
+  event.preventDefault()
+  suppressPaletteClick = false
+  paletteDragState = {
+    ...payload,
+    startX: event.clientX,
+    startY: event.clientY,
+    active: false,
+    overCanvas: false,
+  }
+  window.addEventListener('mousemove', onPaletteDragMove)
+  window.addEventListener('mouseup', onPaletteDragEnd)
+}
+
+function createPaletteGhost(label) {
+  const ghost = document.createElement('div')
+  ghost.textContent = label || '控件'
+  Object.assign(ghost.style, {
+    position: 'fixed',
+    left: '-9999px',
+    top: '-9999px',
+    zIndex: '99999',
+    pointerEvents: 'none',
+    padding: '4px 10px',
+    borderRadius: '4px',
+    background: '#2f3b30',
+    border: '1px solid #7fb07f',
+    color: '#d6f0d6',
+    font: '12px "Segoe UI", "Microsoft YaHei", sans-serif',
+    whiteSpace: 'nowrap',
+    boxShadow: '0 6px 18px rgba(0,0,0,.4)',
+  })
+  document.body.appendChild(ghost)
+  paletteGhost = ghost
+}
+
+function canvasPointAt(clientX, clientY) {
+  const rect = canvasRef.value?.getBoundingClientRect()
+  if (!rect || clientX < rect.left || clientX > rect.right || clientY < rect.top || clientY > rect.bottom) return null
+  return {
+    x: (clientX - rect.left) / scale.value,
+    y: (clientY - rect.top) / scale.value,
+  }
+}
+
+function onPaletteDragMove(event) {
+  const state = paletteDragState
+  if (!state) return
+  if (!state.active) {
+    if (Math.abs(event.clientX - state.startX) < 4 && Math.abs(event.clientY - state.startY) < 4) return
+    state.active = true
+    createPaletteGhost(state.label)
+  }
+  event.preventDefault()
+  state.overCanvas = !!canvasPointAt(event.clientX, event.clientY)
+  canvasRef.value?.classList.toggle('ds-drop-active', state.overCanvas)
+  if (paletteGhost) {
+    paletteGhost.style.left = `${event.clientX + 12}px`
+    paletteGhost.style.top = `${event.clientY + 12}px`
+    paletteGhost.style.opacity = state.overCanvas ? '1' : '0.65'
+  }
+}
+
+function suppressClickOnce() {
+  suppressPaletteClick = true
+  // click 与 mouseup 在同一轮任务中派发；若没有 click（落点在画布上），下一轮自动复位
+  setTimeout(() => { suppressPaletteClick = false }, 0)
+}
+
+function onPaletteDragEnd(event) {
+  window.removeEventListener('mousemove', onPaletteDragMove)
+  window.removeEventListener('mouseup', onPaletteDragEnd)
+  const state = paletteDragState
+  paletteDragState = null
+  paletteGhost?.remove()
+  paletteGhost = null
+  canvasRef.value?.classList.remove('ds-drop-active')
+  if (!state) return
+  if (!state.active) {
+    // 单击：直接在这里添加，并抑制紧随的 click（不依赖 click 是否派发）
+    suppressClickOnce()
+    applyPaletteClick(state)
+    return
+  }
+  suppressClickOnce() // 抑制拖拽结束后紧随的 click
+  const point = canvasPointAt(event.clientX, event.clientY)
+  if (!point) return
+  if (state.kind === 'icon' && state.icon) {
+    const { file, name, path, code, char, glyphName } = state.icon
+    createIconWidget({ file, name, path }, { code, char, name: glyphName }, point.x, point.y)
+  } else if (state.kind === 'widget' && WIDGET_DEFS[state.type]) {
+    addWidget(state.type, point.x, point.y)
+  }
+}
+
+function cancelPaletteDrag() {
+  window.removeEventListener('mousemove', onPaletteDragMove)
+  window.removeEventListener('mouseup', onPaletteDragEnd)
+  paletteDragState = null
+  paletteGhost?.remove()
+  paletteGhost = null
+  canvasRef.value?.classList.remove('ds-drop-active')
+}
+
+function applyPaletteClick(state) {
+  if (state.kind === 'icon' && state.glyph) addIconWidget(state.glyph)
+  else if (state.kind === 'widget' && WIDGET_DEFS[state.type]) addWidgetFromPalette(state.type)
+}
+
+function consumePaletteClick() {
+  if (!suppressPaletteClick) return false
+  suppressPaletteClick = false
+  return true
+}
+
+function onWidgetTileClick(type) {
+  if (consumePaletteClick()) return
+  addWidgetFromPalette(type)
+}
+
+function onIconCellClick(glyph) {
+  if (consumePaletteClick()) return
+  addIconWidget(glyph)
 }
 
 function addWidgetFromPalette(type) {
@@ -745,6 +1516,18 @@ function addWidget(type, centerX, centerY) {
 
 /* ---------------- 属性编辑 ---------------- */
 
+function isSwitchMarginField(field) {
+  return field.key === 'margin' && selectedWidget.value?.type === 'switch'
+}
+
+function numberFieldMin(field) {
+  return isSwitchMarginField(field) ? -switchMaxMargin(selectedWidget.value?.h) : field.min
+}
+
+function numberFieldMax(field) {
+  return isSwitchMarginField(field) ? switchMaxMargin(selectedWidget.value?.h) : field.max
+}
+
 function onFieldInput(field, event) {
   if (!selectedWidget.value) return
   const target = event.target
@@ -762,7 +1545,23 @@ function onFieldInput(field, event) {
     return
   }
 
-  selectedWidget.value[field.key] = value
+  if (isCircularWidget(selectedWidget.value) && (field.key === 'w' || field.key === 'h')) {
+    // 正圆控件必须保持正圆：修改宽或高时，另一个同步为同一数值
+    const size = Number.isFinite(value) ? value : 0
+    selectedWidget.value.w = size
+    selectedWidget.value.h = size
+    normalizeCircularSize(selectedWidget.value)
+    scheduleHistory()
+    return
+  }
+
+    selectedWidget.value[field.key] = value
+    if (selectedWidget.value.type === 'ring' && field.key === 'width') normalizeCircularSize(selectedWidget.value)
+    // margin 的合法范围依赖高度：输入时钳制，改高度时同步收回
+  if (selectedWidget.value.type === 'switch') {
+    if (field.key === 'margin') selectedWidget.value.margin = clampSwitchMargin(value, selectedWidget.value.h)
+    else normalizeSwitchMargin(selectedWidget.value)
+  }
   scheduleHistory()
 }
 
@@ -904,6 +1703,12 @@ function scaleSelection(factor) {
     widget.x = clamp(Math.round(centerX - widget.w / 2), 0, Math.max(0, project.width - widget.w))
     widget.y = clamp(Math.round(centerY - Math.max(1, widget.h) / 2), 0, Math.max(0, project.height - Math.max(1, widget.h)))
     snapWidgetToGrid(widget)
+    normalizeSwitchMargin(widget)
+    if (isCircularWidget(widget)) {
+      normalizeCircularSize(widget)
+      widget.x = clamp(widget.x, 0, Math.max(0, project.width - widget.w))
+      widget.y = clamp(widget.y, 0, Math.max(0, project.height - widget.h))
+    }
   })
   pushHistory()
 }
@@ -966,6 +1771,7 @@ function menuDo(action) {
     save: saveProjectFile,
     undo,
     redo,
+    selectAll: selectAllWidgets,
     duplicate: duplicateSelected,
     delete: deleteSelected,
     export: exportCFile,
@@ -980,6 +1786,18 @@ function menuDo(action) {
 
 function showHelp() {
   setMessage('拖动左侧组件到画布；选中组件后在右侧检查器调整参数；点击工具栏播放按钮可用 SGL + SDL2 仿真运行。', 'info')
+}
+
+/* ---------------- SGL 库配置 ---------------- */
+
+function openSglConfig() {
+  menuOpen.value = ''
+  showSglConfig.value = true
+}
+
+function onSglConfigSaved(payload) {
+  const path = payload?.path ? `（${payload.path}）` : ''
+  logConsole(`SGL 配置已保存${path}；下次运行仿真会按新配置全量重编译 SGL。`, 'success')
 }
 
 /* ---------------- 消息 / 控制台 ---------------- */
@@ -1034,7 +1852,12 @@ async function saveProjectFile() {
       filters: [{ name: 'SGL 设计稿', extensions: ['sgld'] }, { name: 'JSON', extensions: ['json'] }],
     })
     if (!path) return
-    await writeTextFile(path, JSON.stringify(project, null, 2))
+    // 设计稿文件自包含背景图数据，拷到别的机器打开也能还原（本地缓存只用于自动恢复）
+    const payload = { ...project }
+    if (bgAsset && project.bgImage && bgAsset.id === project.bgImage.id) {
+      payload.bgImageAsset = bgAsset
+    }
+    await writeTextFile(path, JSON.stringify(payload, null, 2))
     setMessage(`设计稿已保存：${path}`, 'success')
   } catch (err) {
     setMessage(`保存失败：${err}`, 'error')
@@ -1051,7 +1874,19 @@ async function importProjectFile() {
     if (!selected) return
     const path = Array.isArray(selected) ? selected[0] : selected
     const content = await readTextFile(path)
-    replaceProject(JSON.parse(content))
+    const data = JSON.parse(content)
+    const asset = normalizeBackgroundAsset(data.bgImageAsset)
+    delete data.bgImageAsset
+    replaceProject(data)
+    if (asset && (!data.bgImage?.id || asset.id === data.bgImage.id)) {
+      project.bgImage = {
+        id: asset.id, name: asset.name, width: asset.width, height: asset.height,
+      }
+      activateBgAsset(asset)
+    } else {
+      activateBgAsset(null)
+      project.bgImage = null
+    }
     selectedId.value = null
     selectedIds.value = []
     pushHistory()
@@ -1061,39 +1896,67 @@ async function importProjectFile() {
   }
 }
 
+/* 导出 C 代码时一并带上 SGL 配置：优先用配置页里当前编辑的内容（含未保存修改），
+ * 否则读取真正参与仿真编译的 sgl_config.h；读取失败时交给 Rust 侧从源码树兜底。 */
+async function resolveSglConfigForExport() {
+  const dialog = sglConfigDialogRef.value
+  if (typeof dialog?.currentHeader === 'function' && dialog.isDirty()) {
+    if (dialog.hasErrors()) throw new Error('SGL 配置中有不合法的值，请先修正后再导出')
+    return { content: dialog.currentHeader(), note: '（含配置页未保存的修改）' }
+  }
+  try {
+    const data = await invoke('sgl_config_read')
+    // 源码树里若没有配置文件，按 sgl_cfgfix.h 的默认值完整生成一份
+    const content = data.config?.trim()
+      ? data.config
+      : buildConfigHeader(createConfigItems(data.cfgfix || '', ''))
+    return { content, note: '' }
+  } catch (err) {
+    logConsole(`读取 SGL 配置失败，导出时将由后端读取源码树中的 sgl_config.h：${err}`, 'info')
+    return { content: null, note: '' }
+  }
+}
+
 async function exportCFile() {
   try {
-    const path = await save({
-      title: '导出 SGL C 代码',
-      defaultPath: `${project.name || 'ui_design'}.c`,
-      filters: [{ name: 'C 源文件', extensions: ['c'] }],
+    // 只选目录；SGL 内置点阵字体属于目标工程自带，这里只导出 UI 源码、sgl_config.h 与新生成的字体 C 文件
+    const selected = await open({
+      title: '选择 C 代码导出目录（含 SGL 配置）',
+      directory: true,
+      multiple: false,
     })
-    if (!path) return
-    await writeTextFile(path, generatedCode.value)
+    if (!selected) return
+    const outputDir = Array.isArray(selected) ? selected[0] : selected
 
+    const { content: sglConfig, note: configNote } = await resolveSglConfigForExport()
     const groups = collectIconGroups(project, resolveIconPath)
     const uiFonts = collectUiFontGroups(project)
-    try {
-      let fontFiles = []
-      if (groups.length || uiFonts.length) {
-        const dir = path.replace(/[\\/][^\\/]*$/, '') || '.'
-        const iconFiles = groups.length
-          ? await invoke('designer_generate_icon_fonts', { groups, outputDir: dir })
-          : []
-        const uiFiles = uiFonts.length
-          ? await invoke('designer_generate_ui_fonts', { uiFonts, outputDir: dir })
-          : []
-        fontFiles = [...iconFiles, ...uiFiles]
-      }
-      setMessage(
-        fontFiles.length
-          ? `C 代码已导出：${path}；已生成 ${fontFiles.length} 个字体文件`
-          : `C 代码已导出：${path}`,
-        'success',
-      )
-    } catch (err) {
-      setMessage(`C 代码已导出，但字体生成失败：${err}`, 'error')
-    }
+    const background = backgroundPayload()
+    const files = await invoke('designer_export_c_files', {
+      outputDir,
+      uiCode: generatedCode.value,
+      uiFileName: `${project.name || 'ui_design'}.c`,
+      groups,
+      uiFonts,
+      sglConfig,
+      background,
+    })
+
+    const list = Array.isArray(files) ? files : []
+    const names = list.map((file) => String(file).split(/[\\/]/).pop())
+    const hint = '提示：把 sgl_config.h 放到目标工程的 sgl_src/ 目录；'
+      + (background
+        ? 'designer_bg_image.c（画布背景图）需与 UI 源码一起加入编译。'
+        : '生成的字体 C 文件需与 UI 源码一起加入编译。')
+    logConsole(`导出目录：${outputDir}\n${names.join('\n')}\n${hint}`, 'info')
+    const summary = names.length > 3
+      ? `${names.slice(0, 3).join('、')} 等 ${names.length} 个`
+      : names.join('、')
+    setMessage(
+      `已导出 ${list.length} 个文件到 ${outputDir}${configNote}${summary ? `：${summary}` : ''}；` +
+      (background ? '背景图 C 文件需与 UI 源码一起编译' : '把 sgl_config.h 放到目标工程 sgl_src/ 下'),
+      'success',
+    )
   } catch (err) {
     setMessage(`导出失败：${err}`, 'error')
   }
@@ -1102,7 +1965,12 @@ async function exportCFile() {
 async function copyCode() {
   try {
     await navigator.clipboard.writeText(generatedCode.value)
-    setMessage('已复制到剪贴板', 'success')
+    setMessage(
+      project.bgImage
+        ? '已复制 UI 代码；背景图片数据在 designer_bg_image.c，请用「导出 C 代码」一并导出'
+        : '已复制到剪贴板',
+      'success',
+    )
   } catch (err) {
     setMessage('复制失败，请手动选择代码复制', 'error')
   }
@@ -1111,6 +1979,8 @@ async function copyCode() {
 function newProject() {
   if (!window.confirm('新建会清空当前画布，是否继续？')) return
   replaceProject(createProject())
+  bgSourceCache.clear()
+  activateBgAsset(null)
   selectedId.value = null
   selectedIds.value = []
   pushHistory()
@@ -1124,22 +1994,25 @@ async function runSimulation() {
   clearBuildLogs()
   bottomTab.value = 'build'
   bottomCollapsed.value = false
-  setMessage('正在编译 SGL 仿真程序，日志实时显示在“编译”标签页...', 'info')
   try {
     const iconGroups = collectIconGroups(project, resolveIconPath)
     const uiFonts = collectUiFontGroups(project)
-    const result = await invoke('designer_run_simulation', {
+    const background = backgroundPayload()
+    // 编译进度与启动结果由 Rust 通过 designer-build-log 实时写入底部「编译」面板，
+    // 不在画布上方弹出「编译完成」等提示
+    await invoke('designer_run_simulation', {
       code: generatedCode.value,
       width: project.width,
       height: project.height,
       title: `SGL Designer - ${project.name || 'main_screen'}`,
       iconGroups,
       uiFonts,
+      background,
     })
-    setMessage(result, 'success')
   } catch (err) {
-    appendBuildLog(`[ERROR] ${err}`)
-    setMessage(String(err), 'error')
+    const text = String(err)
+    appendBuildLog(`[ERROR] ${text}`)
+    logConsole(text, 'error')
   } finally {
     busy.value = false
   }
@@ -1148,9 +2021,9 @@ async function runSimulation() {
 async function stopSimulation() {
   try {
     await invoke('designer_stop_simulation')
-    setMessage('已停止仿真窗口', 'success')
+    logConsole('已停止仿真窗口', 'success')
   } catch (err) {
-    setMessage(String(err), 'error')
+    logConsole(String(err), 'error')
   }
 }
 
@@ -1184,6 +2057,12 @@ function onKeyDown(event) {
   if (mod && event.key.toLowerCase() === 'd') {
     event.preventDefault()
     duplicateSelected()
+    return
+  }
+  if (mod && event.key.toLowerCase() === 'a') {
+    // 阻止 WebView 默认的「全选页面文本」，改为全选画布控件
+    event.preventDefault()
+    selectAllWidgets()
     return
   }
   if (event.key === 'Delete' || event.key === 'Backspace') {
@@ -1232,36 +2111,65 @@ async function registerIconFace(file, bytes) {
     await face.load()
     document.fonts.add(face)
     iconFontFamilies[file] = iconFaceFamily(file)
+    iconFontObjectUrls[file] = url
+    iconFontFaces.set(file, face)
   } catch (err) {
+    URL.revokeObjectURL(url)
     console.warn('注册图标字体失败', file, err)
   }
 }
 
+/* 内置字体和用户导入的字体都按 file 找路径再读字节，缓存后预览 / 取模共用。 */
+async function readIconFontBytes(file) {
+  if (!file) return null
+  if (iconFontBytesCache.has(file)) return iconFontBytesCache.get(file)
+  const font = builtinFonts.value.find((item) => item.file === file)
+  if (!font) return null
+  const base64 = await invoke('read_file_as_base64', { path: font.path })
+  const bytes = base64ToBytes(base64)
+  iconFontBytesCache.set(file, bytes)
+  return bytes
+}
+
 async function loadBuiltinFonts() {
   if (builtinFonts.value.length) return builtinFonts.value
+  let fonts = []
   try {
-    const fonts = await invoke('list_builtin_icon_fonts')
-    builtinFonts.value = Array.isArray(fonts) ? fonts : []
-    if (!iconFontFile.value && builtinFonts.value.length) {
-      const preferred = builtinFonts.value.find((font) => /fontawesome/i.test(font.file))
-      iconFontFile.value = (preferred || builtinFonts.value[0]).file
-    }
-    return builtinFonts.value
+    const list = await invoke('list_builtin_icon_fonts')
+    fonts = Array.isArray(list) ? list : []
   } catch (err) {
     console.error('读取内置图标字体失败', err)
     logConsole(`读取内置图标字体失败：${err}`, 'error')
-    return []
   }
+  // 用户导入的字体是本机绝对路径，文件被移动/删除后自动从资源列表里清掉
+  const validCustom = []
+  for (const font of customIconFonts.value) {
+    try {
+      const base64 = await invoke('read_file_as_base64', { path: font.path })
+      iconFontBytesCache.set(font.file, base64ToBytes(base64))
+      validCustom.push(font)
+    } catch (err) {
+      logConsole(`自定义图标字体已失效，已从资源列表移除：${font.path}（${err}）`, 'error')
+    }
+  }
+  if (validCustom.length !== customIconFonts.value.length) {
+    customIconFonts.value = validCustom
+    persistCustomIconFonts()
+  }
+  builtinFonts.value = [...fonts, ...validCustom]
+  if (!iconFontFile.value && builtinFonts.value.length) {
+    const preferred = builtinFonts.value.find((font) => /fontawesome/i.test(font.file))
+    iconFontFile.value = (preferred || builtinFonts.value[0]).file
+  }
+  return builtinFonts.value
 }
 
 async function ensureIconFont(file) {
   if (!file || iconFontFamilies[file] || iconFontPending.has(file)) return
-  const font = builtinFonts.value.find((item) => item.file === file)
-  if (!font) return
   iconFontPending.add(file)
   try {
-    const base64 = await invoke('read_file_as_base64', { path: font.path })
-    await registerIconFace(file, base64ToBytes(base64))
+    const bytes = await readIconFontBytes(file)
+    if (bytes) await registerIconFace(file, bytes)
   } catch (err) {
     console.warn('加载图标字体失败', file, err)
   } finally {
@@ -1299,8 +2207,8 @@ async function loadIconGlyphs(file) {
   if (!font) return
   iconFontLoading.value = true
   try {
-    const base64 = await invoke('read_file_as_base64', { path: font.path })
-    const bytes = base64ToBytes(base64)
+    const bytes = await readIconFontBytes(file)
+    if (!bytes) throw new Error('找不到图标字体文件')
     const opentype = await import('opentype.js')
     const parsed = opentype.parse(bytes.buffer)
     const seen = new Set()
@@ -1336,6 +2244,107 @@ function onIconFontChange() {
   iconFontSearch.value = ''
   iconGlyphLimit.value = 240
   loadIconGlyphs(iconFontFile.value)
+}
+
+/* ---------------- 用户自己的图标字体 ---------------- */
+
+/* 选本地 TTF/OTF 加入资源列表：与内置字体共用同一套预览、拖入画布、取模流程。
+ * 只限制 FreeType 能直接读取的 ttf/otf，避免 woff 在 sgl_font_conv 里取模失败。 */
+async function addCustomIconFonts() {
+  let paths = []
+  try {
+    const selected = await open({
+      directory: false,
+      multiple: true,
+      title: '添加自己的图标字体（可多选，TTF / OTF）',
+      filters: [
+        { name: '图标字体文件', extensions: ['ttf', 'otf'] },
+        { name: '所有文件', extensions: ['*'] },
+      ],
+    })
+    paths = (Array.isArray(selected) ? selected : selected ? [selected] : [])
+      .map((item) => String(item))
+      .filter(Boolean)
+  } catch (err) {
+    console.error('选择图标字体失败', err)
+    setMessage(`选择图标字体失败：${err}`, 'error')
+    return
+  }
+  if (!paths.length) return
+
+  await loadBuiltinFonts()
+  const entries = []
+  let failed = 0
+  for (const path of paths) {
+    const file = path
+    if (customIconFonts.value.some((font) => font.file === file)) continue
+    try {
+      const base64 = await invoke('read_file_as_base64', { path: file })
+      const bytes = base64ToBytes(base64)
+      const opentype = await import('opentype.js')
+      const parsed = opentype.parse(bytes.buffer)
+      if (!parsed?.glyphs?.glyphs) throw new Error('字体缺少字形表')
+      entries.push({ file, path: file, name: fontLabelFromPath(file), custom: true, bytes })
+    } catch (err) {
+      failed += 1
+      setMessage(`无法读取图标字体「${fontLabelFromPath(file)}」：${err}`, 'error')
+    }
+  }
+
+  if (!entries.length) {
+    if (!failed) setMessage('所选字体已在资源列表中', 'info')
+    return
+  }
+
+  for (const entry of entries) {
+    customIconFonts.value.push({ file: entry.file, path: entry.path, name: entry.name, custom: true })
+    builtinFonts.value.push({ file: entry.file, path: entry.path, name: entry.name, custom: true })
+    iconFontBytesCache.set(entry.file, entry.bytes)
+    await registerIconFace(entry.file, entry.bytes)
+  }
+  persistCustomIconFonts()
+  iconFontFile.value = entries[entries.length - 1].file
+  iconFontSearch.value = ''
+  iconGlyphLimit.value = 240
+  await loadIconGlyphs(iconFontFile.value)
+  setMessage(`已添加 ${entries.length} 个自定义图标字体：${entries.map((item) => item.name).join('、')}`, 'success')
+}
+
+/* 只从资源列表移除，不删除磁盘文件；正在被图标控件引用时不许移除。 */
+function removeCustomIconFont() {
+  const font = currentCustomFont.value
+  if (!font) return
+  const used = project.widgets.filter(
+    (widget) => isIconWidget(widget) && iconFontFileOf(widget) === font.file,
+  ).length
+  if (used > 0) {
+    setMessage(`该字体正被 ${used} 个图标控件使用，无法移除`, 'error')
+    return
+  }
+  customIconFonts.value = customIconFonts.value.filter((item) => item.file !== font.file)
+  persistCustomIconFonts()
+  builtinFonts.value = builtinFonts.value.filter((item) => item.file !== font.file)
+  iconGlyphCache.delete(font.file)
+  iconFontBytesCache.delete(font.file)
+  iconFontPending.delete(font.file)
+  const face = iconFontFaces.get(font.file)
+  if (face) {
+    document.fonts.delete(face)
+    iconFontFaces.delete(font.file)
+  }
+  if (iconFontObjectUrls[font.file]) {
+    URL.revokeObjectURL(iconFontObjectUrls[font.file])
+    delete iconFontObjectUrls[font.file]
+  }
+  delete iconFontFamilies[font.file]
+  if (iconFontFile.value === font.file) {
+    iconFontGlyphs.value = []
+    iconFontFile.value = builtinFonts.value[0]?.file || ''
+    iconFontSearch.value = ''
+    iconGlyphLimit.value = 240
+    loadIconGlyphs(iconFontFile.value)
+  }
+  setMessage(`已从资源列表移除：${font.name}（磁盘文件未删除）`, 'success')
 }
 
 async function openIconLibrary(replace = false, tab = 'assets') {
@@ -1455,26 +2464,6 @@ function createIconWidget(font, glyph, centerX, centerY) {
   return widget
 }
 
-function onIconDragStart(event, glyph) {
-  const font = builtinFonts.value.find((item) => item.file === iconFontFile.value)
-  if (!font) {
-    event.preventDefault()
-    return
-  }
-  const payload = {
-    file: font.file,
-    name: font.name,
-    path: font.path,
-    code: glyph.code,
-    char: glyph.char,
-    glyphName: glyph.name,
-  }
-  iconDragPayload.value = payload
-  event.dataTransfer.effectAllowed = 'copy'
-  event.dataTransfer.setData('text/sgl-icon', JSON.stringify(payload))
-  event.dataTransfer.setData('text/plain', glyph.char)
-}
-
 /* ---------------- 二维码预览 ---------------- */
 
 const qrCache = new Map()
@@ -1521,6 +2510,7 @@ function qrCells(widget) {
 
 onMounted(() => {
   loadSaved()
+  ensureUiFonts()
   const savedGrid = Number(localStorage.getItem(GRID_STORAGE_KEY))
   if (Number.isFinite(savedGrid) && savedGrid > 0) {
     gridSize.value = clampNumber(savedGrid, 4, 128, 16)
@@ -1538,12 +2528,11 @@ onMounted(() => {
     resizeObserver.observe(viewportRef.value)
   }
   window.addEventListener('keydown', onKeyDown)
+  window.addEventListener('blur', cancelPaletteDrag)
   logConsole('设计器已就绪，从左侧拖入组件开始设计', 'info')
   loadBuiltinFonts().then(() => {
     ensureProjectIconFonts()
-    if (bottomTab.value === 'assets') {
-      loadIconGlyphs(iconFontFile.value)
-    }
+    loadIconGlyphs(iconFontFile.value)
   })
 
   listen('designer-build-log', (event) => appendBuildLog(event.payload))
@@ -1556,12 +2545,15 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   disposed = true
+  if (bgRefitTimer) clearTimeout(bgRefitTimer)
   if (bottomResizeStart) onBottomResizeEnd()
+  cancelPaletteDrag()
   if (unlistenBuild) {
     unlistenBuild()
     unlistenBuild = null
   }
   window.removeEventListener('keydown', onKeyDown)
+  window.removeEventListener('blur', cancelPaletteDrag)
   window.removeEventListener('mousemove', onDragMove)
   window.removeEventListener('mouseup', onDragEnd)
   if (resizeObserver) resizeObserver.disconnect()
@@ -1573,6 +2565,16 @@ onBeforeUnmount(() => {
 watch(
   () => project.widgets.filter((widget) => isIconWidget(widget)).map((widget) => iconFontFileOf(widget)).join('|'),
   () => ensureProjectIconFonts(),
+)
+
+// 工程里的本地字体一有变化就把对应字体文件注册成 WebView 的 @font-face
+watch(
+  () => (project.fonts || []).map((font) => `${font.symbol}|${font.path}|${font.size}`).join('\n'),
+  () => {
+    uiFontFailed.clear()
+    ensureUiFonts()
+  },
+  { immediate: true }
 )
 
 watch(iconFontSearch, () => {
@@ -1612,7 +2614,7 @@ watch(
 </script>
 
 <template>
-  <div class="page-container designer-page">
+  <div class="page-container designer-page" @dragover.prevent @drop.prevent>
     <!-- 顶部菜单栏 -->
     <div class="ds-menubar">
       <div class="ds-menu" @click.stop="toggleMenu('file')">
@@ -1629,6 +2631,8 @@ watch(
           <button class="ds-menu-item" :disabled="!canUndo" @click="menuDo('undo')">撤销</button>
           <button class="ds-menu-item" :disabled="!canRedo" @click="menuDo('redo')">重做</button>
           <div class="ds-menu-sep"></div>
+          <button class="ds-menu-item" :disabled="!project.widgets.length" @click="menuDo('selectAll')">全选控件 (Ctrl+A)</button>
+          <div class="ds-menu-sep"></div>
           <button class="ds-menu-item" :disabled="!selectedWidget" @click="menuDo('duplicate')">复制组件</button>
           <button class="ds-menu-item" :disabled="!selectedWidget" @click="menuDo('delete')">删除组件</button>
         </div>
@@ -1636,7 +2640,7 @@ watch(
       <div class="ds-menu" @click.stop="toggleMenu('export')">
         <span class="ds-menu-label" :class="{ active: menuOpen === 'export' }">导出</span>
         <div v-if="menuOpen === 'export'" class="ds-dropdown">
-          <button class="ds-menu-item" @click="menuDo('export')">导出 C 代码...</button>
+          <button class="ds-menu-item" title="选择目录，导出 UI 源码、sgl_config.h 与图标/本地字体 C 文件（SGL 内置字体不导出）" @click="menuDo('export')">导出 C 代码到目录...</button>
           <div class="ds-menu-sep"></div>
           <button class="ds-menu-item" @click="menuDo('run')">仿真运行</button>
           <button class="ds-menu-item" @click="menuDo('stop')">停止仿真</button>
@@ -1655,6 +2659,16 @@ watch(
 
     <!-- 工具栏 -->
     <div class="ds-toolbar">
+      <button class="ds-icon-btn" title="新建设计稿" @click="menuDo('new')">
+        <svg viewBox="0 0 16 16"><path d="M3 1.5 H9.5 L12.5 4.5 V14.5 H3 Z" fill="none" stroke="currentColor" stroke-width="1.3" /><path d="M9.5 1.5 V4.5 H12.5 M7.5 7.5 V12 M5.2 9.7 H9.8" fill="none" stroke="currentColor" stroke-width="1.3" /></svg>
+      </button>
+      <button class="ds-icon-btn" title="打开设计稿..." @click="menuDo('import')">
+        <svg viewBox="0 0 16 16"><path d="M1.5 4 H6 L7.5 6 H14.5 V13.5 H1.5 Z" fill="none" stroke="currentColor" stroke-width="1.3" /><path d="M1.5 7 H14.5" stroke="currentColor" stroke-width="1.3" /></svg>
+      </button>
+      <button class="ds-icon-btn" title="保存设计稿..." @click="menuDo('save')">
+        <svg viewBox="0 0 16 16"><path d="M2 2 H11.5 L14 4.5 V14 H2 Z" fill="none" stroke="currentColor" stroke-width="1.3" /><path d="M5 2 V6.5 H10.5 V2 M5 9.5 H11 V14 H5 Z" fill="none" stroke="currentColor" stroke-width="1.3" /></svg>
+      </button>
+      <span class="ds-toolbar-sep"></span>
       <button class="ds-icon-btn" :disabled="!canUndo" title="撤销 (Ctrl+Z)" @click="undo">
         <svg viewBox="0 0 16 16"><path d="M6 3 L2 6.5 L6 10" fill="none" stroke="currentColor" stroke-width="1.4" /><path d="M2 6.5 H9 A4 4 0 0 1 9 14.5 H6" fill="none" stroke="currentColor" stroke-width="1.4" /></svg>
       </button>
@@ -1662,11 +2676,26 @@ watch(
         <svg viewBox="0 0 16 16"><path d="M10 3 L14 6.5 L10 10" fill="none" stroke="currentColor" stroke-width="1.4" /><path d="M14 6.5 H7 A4 4 0 0 0 7 14.5 H10" fill="none" stroke="currentColor" stroke-width="1.4" /></svg>
       </button>
       <span class="ds-toolbar-sep"></span>
+      <button class="ds-icon-btn" title="导出 C 代码到目录..." @click="menuDo('export')">
+        <svg viewBox="0 0 16 16"><path d="M3 1.5 H9.5 L12.5 4.5 V14.5 H3 Z" fill="none" stroke="currentColor" stroke-width="1.3" /><path d="M9.5 1.5 V4.5 H12.5 M5 8 H10.5 M8.5 6 L10.5 8 L8.5 10" fill="none" stroke="currentColor" stroke-width="1.3" /></svg>
+      </button>
+      <button class="ds-icon-btn" title="复制生成的 C 代码" @click="copyCode">
+        <svg viewBox="0 0 16 16"><rect x="5" y="5" width="9" height="9" rx="1" fill="none" stroke="currentColor" stroke-width="1.3" /><path d="M11 5 V3 H2 V12 H5" fill="none" stroke="currentColor" stroke-width="1.3" /></svg>
+      </button>
+      <button class="ds-icon-btn" title="使用说明" @click="showHelp">
+        <svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="6.3" fill="none" stroke="currentColor" stroke-width="1.3" /><path d="M6.2 6.2 A1.9 1.9 0 1 1 8 8.6 V9.6" fill="none" stroke="currentColor" stroke-width="1.3" /><circle cx="8" cy="11.6" r="0.8" fill="currentColor" /></svg>
+      </button>
+      <span class="ds-toolbar-sep"></span>
       <span class="ds-meta">屏幕: <b>1</b></span>
       <span class="ds-meta">组件: <b>{{ project.widgets.length }}</b></span>
       <span class="ds-toolbar-sep"></span>
       <span class="ds-meta mono">Mouse X: {{ mousePos.x }} Y: {{ mousePos.y }}</span>
       <span class="ds-toolbar-spacer"></span>
+      <button class="ds-cfg-btn" title="配置 SGL 库：编辑 sgl_config.h 的全部配置项" @click="openSglConfig">
+        <svg viewBox="0 0 16 16"><path d="M2 4 H14 M2 8 H14 M2 12 H14" stroke="currentColor" stroke-width="1.2" fill="none" /><circle cx="5.5" cy="4" r="1.8" fill="currentColor" /><circle cx="10.5" cy="8" r="1.8" fill="currentColor" /><circle cx="6.5" cy="12" r="1.8" fill="currentColor" /></svg>
+        SGL 配置
+      </button>
+      <span class="ds-toolbar-sep"></span>
       <button class="ds-icon-btn" title="缩小" @click="stepZoom(-1)">
         <svg viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.6" fill="none" stroke="currentColor" stroke-width="1.4" /><path d="M10.5 10.5 L14 14 M5 7 H9" stroke="currentColor" stroke-width="1.4" /></svg>
       </button>
@@ -1747,9 +2776,8 @@ watch(
             v-for="type in PRIMARY_WIDGETS"
             :key="type"
             class="ds-tile"
-            draggable="true"
-            @dragstart="onPaletteDragStart($event, type)"
-            @click="addWidgetFromPalette(type)"
+            @mousedown="startWidgetDrag($event, type)"
+            @click="onWidgetTileClick(type)"
           >
             <span class="ds-tile-icon" :class="`ico-${type}`"></span>
             <span class="ds-tile-name">{{ WIDGET_DEFS[type].name }}</span>
@@ -1766,9 +2794,8 @@ watch(
             v-for="type in VISUAL_WIDGETS"
             :key="type"
             class="ds-tile"
-            draggable="true"
-            @dragstart="onPaletteDragStart($event, type)"
-            @click="addWidgetFromPalette(type)"
+            @mousedown="startWidgetDrag($event, type)"
+            @click="onWidgetTileClick(type)"
           >
             <span class="ds-tile-icon" :class="`ico-${type}`"></span>
             <span class="ds-tile-name">{{ WIDGET_DEFS[type].name }}</span>
@@ -1834,7 +2861,7 @@ watch(
             <svg viewBox="0 0 16 16"><rect x="1.5" y="1.5" width="6" height="6" fill="none" stroke="currentColor" stroke-width="1.3" /><rect x="8.5" y="8.5" width="6" height="6" fill="none" stroke="currentColor" stroke-width="1.3" /></svg>
           </button>
           <span class="ds-commandbar-spacer"></span>
-          <span class="ds-cmd-meta">{{ selectionCount ? `已选择 ${selectionCount} 个控件` : '单击选择，Ctrl / Shift 多选' }}</span>
+          <span class="ds-cmd-meta">{{ selectionCount ? `已选择 ${selectionCount} 个控件` : '单击选择，Ctrl / Shift 多选，Ctrl + A 全选' }}</span>
         </div>
         <section ref="viewportRef" class="ds-canvas-viewport" @mousedown.self="clearSelection">
           <div class="ds-stage-column">
@@ -1848,8 +2875,6 @@ watch(
                 ref="canvasRef"
                 class="ds-canvas"
                 :style="canvasStyle"
-                @dragover.prevent
-                @drop.prevent="onCanvasDrop"
                 @mousemove="onCanvasMouseMove"
                 @mousedown.self="clearSelection"
               >
@@ -1859,12 +2884,12 @@ watch(
                   :style="{ backgroundSize: `${gridSize}px ${gridSize}px` }"
                 ></div>
                 <div
-                  v-for="widget in project.widgets"
+                  v-for="(widget, widgetIndex) in project.widgets"
                   v-show="!widget.hidden"
                   :key="widget.id"
                   class="ds-widget"
                   :class="{ selected: isSelected(widget) }"
-                  :style="widgetBoxStyle(widget)"
+                  :style="widgetBoxStyle(widget, widgetIndex)"
                   @mousedown="startDrag($event, widget, '')"
                 >
                   <div class="ds-widget-inner" :style="widgetInnerStyle(widget)">
@@ -1874,7 +2899,7 @@ watch(
                       :style="{
                         color: widget.textColor,
                         fontSize: fontPx(widget.font) + 'px',
-                        fontFamily: fontFamily(widget.font),
+                        '--text-family': fontFamily(widget.font),
                         background: widget.bgColor || 'transparent',
                         borderRadius: widget.radius + 'px',
                         justifyContent: alignFlex(widget.align),
@@ -1901,7 +2926,7 @@ watch(
                         borderRadius: widget.radius + 'px',
                         opacity: widget.alpha / 255,
                         fontSize: fontPx(widget.font) + 'px',
-                        fontFamily: fontFamily(widget.font),
+                        '--text-family': fontFamily(widget.font),
                       }"
                     >{{ widget.text }}</div>
 
@@ -1930,94 +2955,97 @@ watch(
                       <line x1="0" y1="0" :x2="widget.w" :y2="widget.h" :stroke="widget.color" :stroke-width="widget.width" />
                     </svg>
 
+                    <svg v-else-if="widget.type === 'ring'" class="pv-ring" :viewBox="`0 0 ${Math.max(1, widget.w)} ${Math.max(1, widget.h)}`">
+                      <circle v-bind="ringStyle(widget)" fill="none" />
+                    </svg>
+
+                    <div v-else-if="widget.type === 'roller'" class="pv-roller" :style="rollerBoxStyle(widget)">
+                      <div class="pv-roller-band" :style="rollerBandStyle(widget)"></div>
+                      <div
+                        v-for="row in rollerRows(widget)"
+                        :key="row.key"
+                        class="pv-roller-row"
+                        :style="row.style"
+                      >{{ row.text }}</div>
+                    </div>
+
                     <svg v-else-if="widget.type === 'arc'" class="pv-arc" :viewBox="`0 0 ${Math.max(1, widget.w)} ${Math.max(1, widget.h)}`">
                       <circle
-                        :cx="widget.w / 2"
-                        :cy="widget.h / 2"
-                        :r="Math.max(1, Math.min(widget.w, widget.h) / 2 - Math.max(6, Math.min(widget.w, widget.h) * 0.08))"
+                        v-if="arcGeometry(widget).isRing"
+                        v-bind="arcTrackStyle(widget)"
                         fill="none"
-                        :stroke="widget.bgColor"
-                        :stroke-width="Math.max(6, Math.min(widget.w, widget.h) * 0.16)"
-                        :opacity="widget.mode === 'normal' ? 0 : 1"
                       />
                       <circle
-                        :cx="widget.w / 2"
-                        :cy="widget.h / 2"
-                        :r="Math.max(1, Math.min(widget.w, widget.h) / 2 - Math.max(6, Math.min(widget.w, widget.h) * 0.08))"
+                        v-bind="arcValueStyle(widget)"
                         fill="none"
-                        :stroke="widget.color"
-                        :stroke-width="Math.max(6, Math.min(widget.w, widget.h) * (widget.mode === 'normal' ? 0.24 : 0.16))"
                         pathLength="100"
-                        :stroke-dasharray="`${arcSpan(widget)} 100`"
-                        :stroke-dashoffset="-arcOffset(widget)"
-                        stroke-linecap="round"
-                        :transform="`rotate(-90 ${widget.w / 2} ${widget.h / 2})`"
+                        :transform="`rotate(-90 ${arcGeometry(widget).cx} ${arcGeometry(widget).cy})`"
                       />
                     </svg>
 
-                    <div v-else-if="widget.type === 'slider'" class="pv-slider" :class="widget.direct">
-                      <div class="pv-slider-track" :style="{ background: widget.trackColor, borderRadius: widget.radius + 'px' }"></div>
-                      <div class="pv-slider-fill" :style="sliderFillStyle(widget)"></div>
+                    <div v-else-if="widget.type === 'slider'" class="pv-slider">
+                      <div class="pv-slider-bar" :style="sliderBarStyle(widget)">
+                        <div class="pv-slider-track" :style="{ background: widget.trackColor }"></div>
+                        <div class="pv-slider-fill" :style="sliderFillStyle(widget)"></div>
+                      </div>
                       <div class="pv-slider-knob" :style="sliderKnobStyle(widget)"></div>
                     </div>
 
                     <div
                       v-else-if="widget.type === 'progress'"
                       class="pv-progress"
-                      :style="{
-                        background: widget.trackColor,
-                        border: `${widget.borderWidth}px solid ${widget.borderColor}`,
-                        borderRadius: widget.radius + 'px',
-                      }"
+                      :style="progressTrackStyle(widget)"
                     >
-                      <div
-                        class="pv-progress-fill"
-                        :style="{ background: widget.fillColor, width: clamp(widget.value, 0, 100) + '%', borderRadius: widget.radius + 'px' }"
-                      ></div>
+                      <div class="pv-progress-fill" :style="progressFillStyle(widget)"></div>
                     </div>
 
                     <div
                       v-else-if="widget.type === 'bar'"
                       class="pv-bar"
-                      :style="{ background: widget.trackColor, borderRadius: widget.radius + 'px' }"
+                      :style="barTrackStyle(widget)"
                     >
                       <div class="pv-bar-fill" :style="barFillStyle(widget)"></div>
                     </div>
 
-                    <div
-                      v-else-if="widget.type === 'switch'"
-                      class="pv-switch"
-                      :style="{ background: widget.status ? widget.color : widget.bgColor, borderRadius: (widget.radius || widget.h / 2) + 'px' }"
-                    >
-                      <div
-                        class="pv-switch-knob"
-                        :style="{
-                          background: widget.knobColor,
-                          width: Math.max(4, widget.h - 6) + 'px',
-                          height: Math.max(4, widget.h - 6) + 'px',
-                          transform: widget.status ? `translateX(${Math.max(0, widget.w - widget.h)}px)` : 'translateX(0)',
-                        }"
-                      ></div>
+                    <div v-else-if="widget.type === 'switch'" class="pv-switch">
+                      <div class="pv-switch-body" :style="switchBodyStyle(widget)"></div>
+                      <div class="pv-switch-knob" :style="switchKnobStyle(widget)"></div>
                     </div>
 
-                    <div v-else-if="widget.type === 'checkbox'" class="pv-checkbox">
+                    <div v-else-if="widget.type === 'checkbox'" class="pv-checkbox" :style="{ '--text-family': fontFamily(widget.font) }">
                       <span
                         class="pv-check-box"
-                        :style="{ background: widget.status ? widget.boxColor : 'transparent', borderColor: widget.boxColor, borderRadius: widget.radius + 'px' }"
+                        :style="{
+                          width: checkMark(widget).size + 'px',
+                          height: checkMark(widget).size + 'px',
+                          background: widget.status ? widget.boxColor : 'transparent',
+                          border: widget.status ? '0' : `2px solid ${widget.boxColor}`,
+                          borderRadius: checkMark(widget).radius + 'px',
+                        }"
                       >
-                        <svg v-if="widget.status" viewBox="0 0 12 12" class="pv-check-mark">
-                          <path d="M2 6 L5 9 L10 3" fill="none" :stroke="widget.checkColor" stroke-width="2" />
+                        <svg
+                          v-if="widget.status"
+                          :viewBox="`0 0 ${checkMark(widget).size} ${checkMark(widget).size}`"
+                          class="pv-check-mark"
+                        >
+                          <path
+                            :d="checkMark(widget).d"
+                            fill="none"
+                            :stroke="widget.checkColor"
+                            :stroke-width="checkMark(widget).width"
+                            stroke-linecap="round"
+                            stroke-linejoin="round"
+                          />
                         </svg>
                       </span>
-                      <span :style="{ color: widget.textColor, fontSize: fontPx(widget.font) + 'px', fontFamily: fontFamily(widget.font) }">{{ widget.text }}</span>
+                      <span :style="{ color: widget.textColor, fontSize: fontPx(widget.font) + 'px' }">{{ widget.text }}</span>
                     </div>
 
                     <div
                       v-else-if="widget.type === 'led'"
                       class="pv-led"
                       :style="{
-                        background: widget.status ? widget.onColor : widget.offColor,
-                        boxShadow: widget.status ? `0 0 10px ${rgba(widget.onColor, 0.8)}` : 'none',
+                        background: ledBackground(widget),
                         opacity: widget.alpha / 255,
                       }"
                     ></div>
@@ -2031,7 +3059,7 @@ watch(
                         borderRadius: widget.radius + 'px',
                         color: widget.textColor,
                         fontSize: fontPx(widget.font) + 'px',
-                        fontFamily: fontFamily(widget.font),
+                        '--text-family': fontFamily(widget.font),
                       }"
                     >{{ widget.text }}</div>
 
@@ -2064,10 +3092,6 @@ watch(
             </div>
           </div>
           <div v-if="project.widgets.length === 0" class="ds-canvas-hint">从左侧拖入组件开始设计</div>
-          <div v-if="busy" class="ds-busy">
-            <div class="ds-spinner"></div>
-            <div class="ds-busy-text">正在编译 SGL 仿真程序...</div>
-          </div>
         </section>
 
         <div
@@ -2103,7 +3127,7 @@ watch(
             <button v-if="bottomTab === 'build'" class="ds-mini-btn" @click="clearBuildLogs">清空</button>
             <template v-if="bottomTab === 'code'">
               <button class="ds-mini-btn" @click="copyCode">复制</button>
-              <button class="ds-mini-btn" @click="exportCFile">导出 .c</button>
+              <button class="ds-mini-btn" title="选择目录，导出 UI 源码、sgl_config.h 与图标/本地字体 C 文件（SGL 内置字体不导出）" @click="exportCFile">导出 C 文件</button>
             </template>
             <button class="ds-collapse-btn" :title="bottomCollapsed ? '展开面板' : '收起面板'" @click="bottomCollapsed = !bottomCollapsed">
               <svg viewBox="0 0 16 16"><path :d="bottomCollapsed ? 'M4 10 L8 6 L12 10' : 'M4 6 L8 10 L12 6'" fill="none" stroke="currentColor" stroke-width="1.5" /></svg>
@@ -2113,8 +3137,21 @@ watch(
             <div v-if="bottomTab === 'assets'" class="ds-icons">
               <div class="ds-icons-toolbar">
                 <select class="ds-input ds-select-inline ds-icon-font-select" v-model="iconFontFile" @change="onIconFontChange">
-                  <option v-for="font in builtinFonts" :key="font.file" :value="font.file">{{ font.name }}</option>
+                  <option v-for="font in builtinFonts" :key="font.file" :value="font.file" :title="font.path">
+                    {{ font.custom ? '自定义 · ' : '' }}{{ font.name }}
+                  </option>
                 </select>
+                <button
+                  class="ds-mini-btn"
+                  title="从电脑添加自己的 TTF / OTF 图标字体（可多选），添加后即可预览、拖入画布并参与取模"
+                  @click="addCustomIconFonts"
+                >+ 添加字体</button>
+                <button
+                  v-if="currentCustomFont"
+                  class="ds-mini-btn danger"
+                  title="把当前自定义字体从资源列表移除（不会删除磁盘文件）"
+                  @click="removeCustomIconFont"
+                >移除</button>
                 <input v-model="iconFontSearch" class="ds-input ds-icon-search" type="text" placeholder="搜索图标名称或 Unicode" />
                 <label class="ds-check">字号
                   <select v-model.number="iconDefaultSize" class="ds-select ds-icon-size">
@@ -2122,20 +3159,18 @@ watch(
                   </select>
                 </label>
                 <span class="ds-icons-count">{{ filteredIconGlyphs.length }} 个图标</span>
-                <span class="ds-icons-hint">拖拽图标到画布 · 相同字号会合并生成字体</span>
+                <span class="ds-icons-hint">拖拽或单击图标添加到画布 · 相同字号会合并生成字体</span>
               </div>
               <div v-if="iconFontLoading" class="ds-bottom-empty">正在解析图标字体...</div>
-              <div v-else-if="!builtinFonts.length" class="ds-bottom-empty">未找到内置图标字体</div>
+              <div v-else-if="!builtinFonts.length" class="ds-bottom-empty">暂无图标字体，点「+ 添加字体」导入自己的 TTF / OTF 字体</div>
               <div v-else class="ds-icon-wrap">
                 <button
                   v-for="glyph in visibleIconGlyphs"
                   :key="glyph.code"
                   class="ds-icon-cell"
-                  draggable="true"
                   :title="`${glyph.name}  U+${glyph.code.toString(16).toUpperCase()}（拖拽或单击添加到画布）`"
-                  @dragstart="onIconDragStart($event, glyph)"
-                  @dragend="iconDragPayload = null"
-                  @click="addIconWidget(glyph)"
+                  @mousedown="startIconDrag($event, glyph)"
+                  @click="onIconCellClick(glyph)"
                 >
                   <span class="ds-icon-glyph" :style="{ '--icon-family': iconFontFamilies[iconFontFile] || 'inherit' }">{{ glyph.char }}</span>
                 </button>
@@ -2170,7 +3205,7 @@ watch(
                 class="ds-build-line"
                 :class="{ error: /\[ERROR\]|失败|error/i.test(line), ok: /完成|已启动/.test(line) }"
               >{{ line }}</div>
-              <div v-if="!buildLogs.length" class="ds-bottom-empty">点击“运行”后，gcc 与图标字体生成的编译日志会显示在这里</div>
+              <div v-if="!buildLogs.length" class="ds-bottom-empty">点击“运行”后，内置 TCC 编译与图标字体生成的日志会显示在这里（无需 gcc / CMake / make）</div>
             </div>
 
             <pre v-else class="ds-code">{{ generatedCode }}</pre>
@@ -2214,6 +3249,7 @@ watch(
                     <label class="ds-label">{{ field.label }}</label>
                     <input class="ds-input" type="number" :min="field.min" :value="selectedWidget[field.key]" @input="updateCommon(field, $event)" />
                   </div>
+                  <p v-if="isCircularWidget(selectedWidget)" class="ds-hint-text">圆形、指示灯与圆环始终保持正圆（长宽一致）：修改宽或高，另一个会同步为相同数值；圆环直径还会收敛为偶数。</p>
                 </div>
               </details>
 
@@ -2227,8 +3263,8 @@ watch(
                       v-if="field.type === 'number'"
                       class="ds-input"
                       type="number"
-                      :min="field.min"
-                      :max="field.max"
+                      :min="numberFieldMin(field)"
+                      :max="numberFieldMax(field)"
                       :value="selectedWidget[field.key]"
                       @input="onFieldInput(field, $event)"
                     />
@@ -2240,6 +3276,14 @@ watch(
                       :value="selectedWidget[field.key]"
                       @input="onFieldInput(field, $event)"
                     />
+
+                    <textarea
+                      v-else-if="field.type === 'textarea'"
+                      class="ds-input ds-textarea"
+                      rows="4"
+                      :value="selectedWidget[field.key]"
+                      @input="onFieldInput(field, $event)"
+                    ></textarea>
 
                     <div v-else-if="field.type === 'color'" class="ds-color">
                       <input class="ds-swatch" type="color" :value="selectedWidget[field.key] || '#000000'" @input="onFieldInput(field, $event)" />
@@ -2270,6 +3314,11 @@ watch(
                       <span>{{ selectedWidget[field.key] ? '已启用' : '未启用' }}</span>
                     </label>
                   </div>
+
+                  <p v-if="selectedWidget.type === 'switch'" class="ds-hint-text">
+                    滑块间距可正可负：正值让内部滑块缩小，负值让外框缩小、滑块超出外框；
+                    绝对值必须小于控件高度的一半（当前允许 ±{{ switchMaxMargin(selectedWidget.h) }}）。
+                  </p>
 
                   <template v-if="isIconSelection">
                     <div class="ds-row">
@@ -2350,6 +3399,30 @@ watch(
                       <input class="ds-input ds-color-text" type="text" :value="project.bgColor" @input="onProjectColorInput($event.target.value)" />
                     </div>
                   </div>
+                  <div class="ds-row">
+                    <label class="ds-label">背景图片</label>
+                    <div class="ds-bg-actions">
+                      <button class="ds-mini-btn" :disabled="bgBusy" @click="chooseBackgroundImage">{{ bgBusy ? '处理中…' : (project.bgImage ? '更换' : '选择图片') }}</button>
+                      <button class="ds-mini-btn danger" :disabled="!project.bgImage || bgBusy" @click="clearBackgroundImage">清除</button>
+                    </div>
+                  </div>
+                  <div class="ds-row">
+                    <label class="ds-label">填充方式</label>
+                    <select class="ds-input ds-select-inline" :value="project.bgFitMode" :disabled="bgBusy" @change="onBgFitModeChange">
+                      <option value="stretch">拉伸铺满（整图完整显示）</option>
+                      <option value="cover">等比裁剪铺满（不变形）</option>
+                    </select>
+                  </div>
+                  <div class="ds-row" v-if="project.bgImage">
+                    <label class="ds-label">图片预览</label>
+                    <div class="ds-bg-info">
+                      <img v-if="bgPreview" class="ds-bg-thumb" :src="bgPreview" alt="背景图预览" />
+                      <div class="ds-bg-text">
+                        <span class="ds-bg-name" :title="project.bgImage.name">{{ project.bgImage.name }}</span>
+                        <span class="ds-bg-meta">{{ project.bgImage.width }}×{{ project.bgImage.height }} · RGB565 · {{ project.bgFitMode === 'cover' ? '等比裁剪' : '拉伸铺满' }}</span>
+                      </div>
+                    </div>
+                  </div>
                 </div>
               </details>
 
@@ -2360,7 +3433,7 @@ watch(
                     <li>从左侧拖入组件，单击组件后在右侧调整参数</li>
                     <li>拖拽组件移动，拖拽控制点缩放</li>
                     <li>方向键微调，Shift + 方向键 10 像素</li>
-                    <li>Delete 删除，Ctrl + Z / Y 撤销重做</li>
+                    <li>Delete 删除，Ctrl + A 全选，Ctrl + Z / Y 撤销重做</li>
                     <li>运行按钮会用 SGL + SDL2 打开真实渲染窗口</li>
                   </ul>
                 </div>
@@ -2404,9 +3477,9 @@ watch(
           <div v-else class="ds-pane">
             <div v-for="font in FONT_OPTIONS" :key="font.value" class="ds-font-item">
               <div class="ds-font-name">{{ font.label }}</div>
-              <div class="ds-font-sample" :style="{ fontSize: fontPx(font.value) + 'px' }">Aa 0123 SGL</div>
+              <div class="ds-font-sample" :style="{ fontSize: fontPx(font.value) + 'px', '--text-family': fontFamily(font.value) }">Aa 0123 SGL</div>
             </div>
-            <p class="ds-hint-text">内置点阵字体主要覆盖 ASCII。</p>
+            <p class="ds-hint-text">内置字体是 SGL 的 4bpp 点阵（主要覆盖 ASCII），画布用同族矢量字体近似预览，字形以仿真窗口为准。</p>
 
             <div class="ds-font-section">
               <div class="ds-font-section-title">本地系统字体</div>
@@ -2441,11 +3514,11 @@ watch(
                 </div>
                 <div
                   class="ds-font-sample"
-                  :style="{ fontSize: Math.min(font.size, 32) + 'px', fontFamily: `'${font.name}', sans-serif` }"
+                  :style="{ fontSize: Math.min(font.size, 32) + 'px', '--text-family': fontFamily(font.symbol) }"
                 >Aa 0123 中文</div>
                 <div v-if="systemFontUseCount(font)" class="ds-hint-text">已被 {{ systemFontUseCount(font) }} 个控件使用</div>
               </div>
-              <p class="ds-hint-text">编译时只转换所选字体在界面中实际使用到的字符。</p>
+              <p class="ds-hint-text">画布直接加载所选字体文件预览；编译只转换界面实际用到的字符，仿真按设定字号生成 4bpp 点阵，笔画细节会与浏览器抗锯齿渲染略有差异。</p>
             </div>
           </div>
         </div>
@@ -2457,6 +3530,13 @@ watch(
       <span v-if="validationErrors.length" class="ds-status-warn">{{ validationErrors.length }} 个警告</span>
       <span class="ds-status-right">SGL UI Designer · {{ project.width }}×{{ project.height }} · {{ Math.round(scale * 100) }}%{{ gridEnabled ? ` · 栅格 ${gridSize}px` : '' }}{{ gridSnap ? ' · 吸附' : '' }}</span>
     </div>
+
+    <SglConfigDialog
+      v-if="showSglConfig"
+      ref="sglConfigDialogRef"
+      @close="showSglConfig = false"
+      @saved="onSglConfigSaved"
+    />
   </div>
 </template>
 
@@ -2612,6 +3692,22 @@ watch(
   opacity: 0.35;
   cursor: default;
 }
+.ds-cfg-btn {
+  height: 26px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 9px;
+  border-radius: 4px;
+  border: 1px solid #3c6a9e;
+  background: #2b4a70;
+  color: #e8f2ff;
+  font-size: 11.5px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.ds-cfg-btn svg { width: 13px; height: 13px; }
+.ds-cfg-btn:hover { background: #35628f; border-color: #4a9eff; }
 .ds-toolbar-sep {
   width: 1px;
   height: 18px;
@@ -2961,6 +4057,29 @@ watch(
   border: none;
   background: linear-gradient(160deg, transparent 44%, #b0b0b0 45%, #b0b0b0 52%, transparent 53%);
 }
+.ico-ring {
+  width: 14px;
+  height: 14px;
+  border: 3px solid #9a9a9a;
+  border-radius: 50%;
+  background: transparent;
+}
+.ico-roller {
+  width: 14px;
+  height: 16px;
+  background: #d8d8d8;
+  border-color: #8d8d8d;
+}
+.ico-roller::after {
+  content: "";
+  position: absolute;
+  left: 1px;
+  right: 1px;
+  top: 5px;
+  height: 4px;
+  background: #7b7b7b;
+  box-shadow: 0 4px 0 #9a9a9a, 0 -4px 0 #9a9a9a;
+}
 .ico-switch {
   width: 20px;
   height: 11px;
@@ -2997,9 +4116,8 @@ watch(
   width: 11px;
   height: 11px;
   border-radius: 50%;
-  background: #4caf50;
   border: none;
-  box-shadow: 0 0 5px rgba(76, 175, 80, 0.9);
+  background: radial-gradient(circle closest-side at 50% 50%, #8df7a8 0%, #4caf50 42%, #1a6b2c 80%, #08220f 100%);
 }
 .ico-textbox {
   background: #1e1e1e;
@@ -3033,9 +4151,13 @@ watch(
 }
 .ico-progress {
   border: none;
+  background: linear-gradient(90deg, #4caf50 0 25%, transparent 25% 37%, #4caf50 37% 68%, transparent 68% 80%, #4caf50 80% 100%);
+}
+.ico-bar {
+  border: none;
   background: #3a3a3a;
 }
-.ico-progress::after {
+.ico-bar::after {
   content: "";
   position: absolute;
   left: 0;
@@ -3043,10 +4165,6 @@ watch(
   width: 65%;
   height: 100%;
   background: #4caf50;
-}
-.ico-bar {
-  border: none;
-  background: linear-gradient(90deg, #4caf50 0 25%, transparent 25% 37%, #4caf50 37% 68%, transparent 68% 80%, #4caf50 80% 100%);
 }
 .ico-arc {
   border: 2px solid #4caf50;
@@ -3108,8 +4226,8 @@ watch(
   position: relative;
   overflow: auto;
   display: flex;
-  align-items: center;
-  justify-content: center;
+  align-items: flex-start;
+  justify-content: flex-start;
   padding: 16px;
   background-color: #2b2b2b;
   background-image: radial-gradient(#3d3d3d 1px, transparent 1px);
@@ -3119,6 +4237,7 @@ watch(
   display: flex;
   flex-direction: column;
   flex-shrink: 0;
+  margin: auto;
 }
 .ds-screen-tab {
   height: 24px;
@@ -3175,28 +4294,6 @@ watch(
   font-size: 12px;
   letter-spacing: 1px;
 }
-.ds-busy {
-  position: absolute;
-  inset: 0;
-  background: rgba(20, 20, 20, 0.62);
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 10px;
-  z-index: 50;
-}
-.ds-spinner {
-  width: 30px;
-  height: 30px;
-  border-radius: 50%;
-  border: 3px solid rgba(255, 255, 255, 0.2);
-  border-top-color: #4caf50;
-  animation: ds-spin 0.9s linear infinite;
-}
-.ds-busy-text { color: #ddd; font-size: 12px; }
-@keyframes ds-spin { to { transform: rotate(360deg); } }
-
 /* ---------- 画布控件 ---------- */
 .ds-widget {
   position: absolute;
@@ -3210,7 +4307,6 @@ watch(
 .ds-widget.selected {
   outline: 1px solid #4caf50;
   outline-offset: 0;
-  z-index: 10;
 }
 .ds-widget-inner {
   position: relative;
@@ -3221,8 +4317,22 @@ watch(
 .pv-label,
 .pv-button,
 .pv-textbox,
-.pv-checkbox {
-  font-family: Consolas, "Courier New", monospace !important;
+.pv-checkbox,
+.pv-checkbox > span,
+.pv-roller-row {
+  /* 全局存在 font-family !important，行内 font-family 会被压掉；
+     只能像图标字体那样用 CSS 变量把「控件选中的字体」传进这条 !important 规则。
+     checkbox 的文字在子 span、roller 的文字在每一行，变量从父元素继承下来，必须一并声明，
+     否则会被 .designer-page * 的全局 !important 规则改回界面字体。 */
+  font-family: var(--text-family, Consolas, "Courier New", monospace) !important;
+  /* 尽量靠近 SGL 点阵字体的逐字推进，避免浏览器字距/连字带来的偏差 */
+  font-kerning: none;
+  font-variant-ligatures: none;
+  /* SGL 点阵字体是灰度 4bpp 抗锯齿，没有 ClearType 子像素彩边。
+     opacity < 1 会让 Chromium 把文字画进独立透明层，强制改用灰度抗锯齿；
+     0.999 肉眼不可见，也不会改变文字颜色。 */
+  -webkit-font-smoothing: antialiased;
+  opacity: 0.999;
 }
 .pv-label {
   width: 100%;
@@ -3270,23 +4380,45 @@ watch(
   top: 0;
 }
 .pv-arc { width: 100%; height: 100%; }
+.pv-ring { width: 100%; height: 100%; display: block; }
+.pv-roller {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  font-family: var(--text-family, Consolas, "Courier New", monospace) !important;
+  font-kerning: none;
+  font-variant-ligatures: none;
+  -webkit-font-smoothing: antialiased;
+  opacity: 0.999;
+}
+.pv-roller-band {
+  position: absolute;
+  height: 100%;
+}
+.pv-roller-row {
+  position: absolute;
+  left: 0;
+  right: 0;
+  text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+}
 .pv-slider {
   position: relative;
   width: 100%;
   height: 100%;
-  display: flex;
-  align-items: center;
+  overflow: hidden;
 }
+/* 轨道矩形由 SGL 的 bar + desc_area 裁剪得到：圆角只作用于整条轨道，
+ * fill / track 是同一矩形上被裁出的两段，不能各自设圆角。 */
+.pv-slider-bar { position: absolute; overflow: hidden; }
 .pv-slider-track,
 .pv-slider-fill { position: absolute; }
-.pv-slider-track { inset: 35% 0; }
-.pv-slider.vertical .pv-slider-track { inset: 0 35%; }
-.pv-slider-fill { inset: 35% auto 35% 0; width: 50%; }
-.pv-slider.vertical .pv-slider-fill { inset: auto 35% 0 35%; height: 50%; }
+.pv-slider-track { inset: 0; }
 .pv-slider-knob {
   position: absolute;
   border-radius: 50%;
-  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
 }
 .pv-progress,
 .pv-bar {
@@ -3303,35 +4435,44 @@ watch(
   height: 100%;
 }
 .pv-switch {
+  position: relative;
   width: 100%;
   height: 100%;
-  display: flex;
-  align-items: center;
-  padding: 3px;
+}
+.pv-switch-body {
+  position: absolute;
+  box-sizing: border-box;
 }
 .pv-switch-knob {
-  border-radius: 50%;
-  transition: transform 0.2s ease;
+  position: absolute;
+  /* SGL 切换时有 180ms 的 ease-out 动画，这里用左侧位移近似 */
+  transition: left 0.18s ease-out;
 }
 .pv-checkbox {
   width: 100%;
   display: flex;
   align-items: center;
-  gap: 6px;
+  /* SGL: text_x = align_pos.x + box_w + 4 */
+  gap: 4px;
   white-space: nowrap;
   overflow: hidden;
   line-height: 1.1;
 }
 .pv-check-box {
-  width: 18px;
-  height: 18px;
+  /* 宽高 / 圆角 / 边框由 sgl_checkbox_construct_cb 的参数决定，行内样式覆盖 */
+  width: 23px;
+  height: 23px;
   border: 2px solid;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
 }
-.pv-check-mark { width: 12px; height: 12px; }
+.pv-check-mark {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
 .pv-qrcode { width: 100%; height: 100%; display: block; }
 
 .ds-handle {
@@ -3782,6 +4923,13 @@ watch(
   padding: 0 5px;
   outline: none;
 }
+.ds-textarea {
+  height: auto;
+  min-height: 62px;
+  padding: 4px 5px;
+  line-height: 1.45;
+  resize: vertical;
+}
 .ds-input:focus {
   border-color: #4caf50;
   box-shadow: 0 0 0 1px rgba(76, 175, 80, 0.25);
@@ -3807,6 +4955,27 @@ watch(
   flex-shrink: 0;
 }
 .ds-color-text { text-transform: lowercase; }
+.ds-bg-actions { flex: 1; min-width: 0; display: flex; gap: 4px; }
+.ds-bg-actions .ds-mini-btn { flex: 1; }
+.ds-bg-info { flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px; }
+.ds-bg-thumb {
+  width: 36px;
+  height: 26px;
+  flex-shrink: 0;
+  object-fit: cover;
+  border: 1px solid #444;
+  border-radius: 3px;
+  background: #1d1d1d;
+}
+.ds-bg-text { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.ds-bg-name {
+  font-size: 10.5px;
+  color: #cfcfcf;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ds-bg-meta { font-size: 9.5px; color: #7f8b80; }
 .ds-switch-row {
   flex: 1;
   display: flex;
@@ -3891,7 +5060,7 @@ watch(
 }
 .ds-font-sample {
   color: #d8d8d8;
-  font-family: Consolas, monospace !important;
+  font-family: var(--text-family, Consolas, monospace) !important;
   line-height: 1.2;
   overflow: hidden;
   white-space: nowrap;
@@ -4036,6 +5205,8 @@ html:not(.dark) .ds-icon-btn:hover:not(:disabled) {
   border-color: #c7ccd4;
   color: #1f2733;
 }
+html:not(.dark) .ds-cfg-btn { background: #e8f1fb; border-color: #9dc2e8; color: #2b5f8a; }
+html:not(.dark) .ds-cfg-btn:hover { background: #d6e8fa; border-color: #4a90d9; }
 html:not(.dark) .ds-toolbar-sep { background: #d9dde3; }
 html:not(.dark) .ds-meta { color: #6b7280; }
 html:not(.dark) .ds-meta b { color: #333a45; }
@@ -4158,6 +5329,9 @@ html:not(.dark) .ico-circle {
 html:not(.dark) .ico-line {
   background: linear-gradient(160deg, transparent 44%, #8b93a1 45%, #8b93a1 52%, transparent 53%);
 }
+html:not(.dark) .ico-ring { border-color: #8b93a1; }
+html:not(.dark) .ico-roller { background: #f2f3f5; border-color: #a8b0ba; }
+html:not(.dark) .ico-roller::after { background: #8b93a1; box-shadow: 0 4px 0 #c7ccd4, 0 -4px 0 #c7ccd4; }
 html:not(.dark) .ico-switch::after { background: #ffffff; }
 html:not(.dark) .ico-textbox { background: #f2f3f5; }
 html:not(.dark) .ico-textbox::after { background: #8b93a1; }
@@ -4171,7 +5345,7 @@ html:not(.dark) .ico-slider::after {
   background: #ffffff;
   box-shadow: 0 0 0 1px #a8b0ba;
 }
-html:not(.dark) .ico-progress { background: #e1e4e9; }
+html:not(.dark) .ico-bar { background: #e1e4e9; }
 html:not(.dark) .ico-screen {
   border-color: #57a05e;
   background: #e6f2e7;
@@ -4202,12 +5376,6 @@ html:not(.dark) .ds-canvas-grid {
     linear-gradient(90deg, rgba(0, 0, 0, 0.07) 1px, transparent 1px);
 }
 html:not(.dark) .ds-canvas-hint { color: rgba(0, 0, 0, 0.28); }
-html:not(.dark) .ds-busy { background: rgba(244, 245, 247, 0.72); }
-html:not(.dark) .ds-spinner {
-  border-color: rgba(0, 0, 0, 0.12);
-  border-top-color: #4caf50;
-}
-html:not(.dark) .ds-busy-text { color: #333a45; }
 
 /* ---------- 底部面板 ---------- */
 html:not(.dark) .ds-bottom {
@@ -4437,5 +5605,15 @@ html:not(.dark) .ds-font-section {
 }
 html:not(.dark) .ds-font-section-title {
   color: #444b55;
+}
+
+/* 从左侧组件库 / 底部资源库拖入时的落点提示 */
+.ds-canvas.ds-drop-active {
+  outline: 2px solid #7fb07f;
+  outline-offset: -2px;
+}
+.ds-tile,
+.ds-icon-cell {
+  touch-action: none;
 }
 </style>

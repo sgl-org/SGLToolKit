@@ -1,6 +1,15 @@
 // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
 use serde::{Deserialize};
-use tauri::Emitter;
+use tauri::{Emitter, Manager};
+
+// 内置 TCC 编译器 + SGL 源码快照 + SDL2.dll。
+// build.rs 在构建期把它们打成 designer_runtime.zip，此处整体嵌入 exe，
+// 首次运行仿真时释放到 %TEMP%\sgltoolkit_runtime。
+// 因此最终用户无需安装 gcc / MinGW，也无需 CMake / make 或额外源码目录。
+static DESIGNER_RUNTIME_ZIP: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/designer_runtime.zip"));
+static DESIGNER_RUNTIME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+const DESIGNER_COMPILER_TAG: &str = "tcc-0.9.27";
 
 // 将 sgl_font_conv.exe 嵌入到主程序中（编译时嵌入到二进制中）
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
@@ -11,6 +20,7 @@ static SGL_FONT_CONV_EXE: &[u8] = &[];
 
 // 内置图标字体：编译期一起打进 exe，运行时释放到临时目录后即可被前端与取模工具读取。
 // 新增字体时，把文件放进 binaries/ 并在下面数组里加一行即可（tauri.conf.json 的 resources 同步补一份）。
+// 用户自己的图标字体无需改动这里：设计器「资源 → 添加字体」可直接导入本地 TTF/OTF。
 static BUILTIN_ICON_FONTS: &[(&str, &[u8])] = &[
     ("FontAwesome.otf", include_bytes!("../binaries/FontAwesome.otf")),
     ("Blockheads United.ttf", include_bytes!("../binaries/Blockheads United.ttf")),
@@ -24,8 +34,6 @@ static BUILTIN_ICON_FONTS: &[(&str, &[u8])] = &[
     ("MaterialIconsSharp-Regular.otf", include_bytes!("../binaries/MaterialIconsSharp-Regular.otf")),
     ("MaterialIconsTwoTone-Regular.otf", include_bytes!("../binaries/MaterialIconsTwoTone-Regular.otf")),
     ("Numberpile.otf", include_bytes!("../binaries/Numberpile.otf")),
-    ("Oil Crisis A.otf", include_bytes!("../binaries/Oil Crisis A.otf")),
-    ("Oil Crisis B.otf", include_bytes!("../binaries/Oil Crisis B.otf")),
     ("Type Icons.ttf", include_bytes!("../binaries/Type Icons.ttf")),
     ("icon-works-webfont.ttf", include_bytes!("../binaries/icon-works-webfont.ttf")),
     ("file-icons.ttf", include_bytes!("../binaries/file-icons.ttf")),
@@ -724,11 +732,184 @@ async fn zip_files(files: Vec<ZipFile>, output_path: String) -> std::collections
 static DESIGNER_SIM: std::sync::Mutex<Option<std::process::Child>> =
     std::sync::Mutex::new(None);
 
-fn designer_repo_root() -> std::path::PathBuf {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+/// 内置运行时资源的内容指纹，用于判断临时目录里的副本是否需要更新。
+fn designer_runtime_hash() -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    DESIGNER_RUNTIME_ZIP.hash(&mut hasher);
+    format!("{:016x}-{}", hasher.finish(), DESIGNER_RUNTIME_ZIP.len())
+}
+
+/// 把 exe 内嵌的 TCC + SGL 源码释放到临时目录（内容一致时直接复用）。
+/// 快照被重建时顺带恢复用户保存的 sgl_config.h；正常仿真不会覆盖任何手工改动。
+fn designer_extract_runtime(app: Option<&tauri::AppHandle>) -> Result<std::path::PathBuf, String> {
+    let _guard = DESIGNER_RUNTIME_LOCK
+        .lock()
+        .map_err(|e| format!("仿真运行时资源锁异常: {}", e))?;
+    let dir = std::env::temp_dir().join("sgltoolkit_runtime");
+    let stamp = dir.join(".stamp");
+    let expected = designer_runtime_hash();
+    let ready = std::fs::read_to_string(&stamp)
+        .map(|s| s == expected)
+        .unwrap_or(false)
+        && dir.join("tcc").join("tcc.exe").is_file()
+        && dir.join("sgl").join("sgl_src").is_dir();
+    if ready {
+        return Ok(dir);
+    }
+
+    if dir.exists() {
+        std::fs::remove_dir_all(&dir)
+            .map_err(|e| format!("清理旧的仿真运行时目录失败: {}", e))?;
+    }
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("创建仿真运行时目录失败: {}", e))?;
+
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(DESIGNER_RUNTIME_ZIP))
+        .map_err(|e| format!("读取内置仿真运行时失败: {}", e))?;
+    for index in 0..archive.len() {
+        let mut entry = archive
+            .by_index(index)
+            .map_err(|e| format!("解压内置仿真运行时失败: {}", e))?;
+        let relative = entry
+            .enclosed_name()
+            .ok_or_else(|| format!("内置资源包含非法路径: {}", entry.name()))?
+            .to_path_buf();
+        let dest = dir.join(&relative);
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("创建仿真运行时子目录失败: {}", e))?;
+        }
+        let mut file = std::fs::File::create(&dest)
+            .map_err(|e| format!("写入 {} 失败: {}", relative.display(), e))?;
+        std::io::copy(&mut entry, &mut file)
+            .map_err(|e| format!("解压 {} 失败: {}", relative.display(), e))?;
+    }
+    apply_sgl_config_backup(app, &dir.join("sgl"));
+    std::fs::write(&stamp, &expected)
+        .map_err(|e| format!("写入仿真运行时标记失败: {}", e))?;
+    Ok(dir)
+}
+
+fn designer_has_sources(root: &std::path::Path) -> bool {
+    root.join("sgl_src").join("core").is_dir()
+        && root
+            .join("sgl_port")
+            .join("designer")
+            .join("designer_main.c")
+            .is_file()
+}
+
+/// 源码根目录：开发目录 -> 打包资源目录 -> exe 同级目录 -> exe 内嵌快照。
+fn designer_repo_root(
+    app: &tauri::AppHandle,
+    embedded: &std::path::Path,
+) -> Result<std::path::PathBuf, String> {
+    let dev = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .map(|p| p.to_path_buf())
-        .unwrap_or_else(|| std::path::PathBuf::from("."))
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    if designer_has_sources(&dev) {
+        return Ok(dev);
+    }
+    if let Ok(res) = app.path().resource_dir() {
+        if designer_has_sources(&res) {
+            return Ok(res);
+        }
+        let nested = res.join("sgl");
+        if designer_has_sources(&nested) {
+            return Ok(nested);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            if designer_has_sources(dir) {
+                return Ok(dir.to_path_buf());
+            }
+            let nested = dir.join("sgl");
+            if designer_has_sources(&nested) {
+                return Ok(nested);
+            }
+        }
+    }
+    if designer_has_sources(embedded) {
+        return Ok(embedded.to_path_buf());
+    }
+    Err(format!(
+        "未找到 SGL 源码目录（已尝试开发目录、资源目录、程序目录与内置源码快照 {}）",
+        embedded.display()
+    ))
+}
+
+/// 用户保存的 sgl_config.h 持久副本。运行时源码快照位于 %TEMP%，
+/// 重建 exe 后会被整体替换，所以另存一份到应用数据目录。
+fn sgl_config_backup_path(app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
+    app.path()
+        .app_data_dir()
+        .ok()
+        .map(|dir| dir.join("sgl_config.h"))
+}
+
+/// 只在运行时快照刚重建时调用：把持久副本写回新解压的源码树。
+fn apply_sgl_config_backup(app: Option<&tauri::AppHandle>, root: &std::path::Path) {
+    let Some(app) = app else {
+        return;
+    };
+    let Some(backup) = sgl_config_backup_path(app) else {
+        return;
+    };
+    let Ok(text) = std::fs::read_to_string(&backup) else {
+        return;
+    };
+    let target = root.join("sgl_src").join("sgl_config.h");
+    if let Err(e) = std::fs::write(&target, &text) {
+        designer_log(app, format!("[WARN] 恢复 SGL 配置失败: {}", e));
+    }
+}
+
+/// 定位「真正参与仿真编译」的 sgl_config.h 与 sgl_cfgfix.h。
+fn sgl_config_paths(app: &tauri::AppHandle) -> Result<(std::path::PathBuf, std::path::PathBuf), String> {
+    let runtime = designer_extract_runtime(Some(app))?;
+    let root = designer_repo_root(app, &runtime.join("sgl"))?;
+    Ok((
+        root.join("sgl_src").join("sgl_config.h"),
+        root.join("sgl_src").join("include").join("sgl_cfgfix.h"),
+    ))
+}
+
+/// 编译器标记里带上 sgl_config.h 的内容指纹：头文件改动不会被
+/// designer_needs_rebuild 感知，靠这里强制清空 .o 全量重编。
+fn designer_config_tag(root: &std::path::Path) -> String {
+    use std::hash::{Hash, Hasher};
+    let text = std::fs::read_to_string(root.join("sgl_src").join("sgl_config.h"))
+        .unwrap_or_default();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    format!("{}-{:016x}", DESIGNER_COMPILER_TAG, hasher.finish())
+}
+
+fn designer_prepare_obj_dir(obj_dir: &std::path::Path, root: &std::path::Path) -> Result<(), String> {
+    std::fs::create_dir_all(obj_dir)
+        .map_err(|e| format!("创建仿真目标文件目录失败: {}", e))?;
+    let tag = obj_dir.join(".compiler");
+    let expected = designer_config_tag(root);
+    let matched = std::fs::read_to_string(&tag)
+        .map(|s| s == expected)
+        .unwrap_or(false);
+    if matched {
+        return Ok(());
+    }
+    if let Ok(entries) = std::fs::read_dir(obj_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file() && path.extension().map(|e| e == "o").unwrap_or(false) {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+    std::fs::write(&tag, &expected)
+        .map_err(|e| format!("写入编译器标记失败: {}", e))?;
+    Ok(())
 }
 
 /// 设计器仿真需要的 SGL 组件源码（只挑用到的，避免编译全部组件）
@@ -739,6 +920,8 @@ fn designer_widget_sources() -> Vec<&'static str> {
         "widgets/rect/sgl_rect.c",
         "widgets/line/sgl_line.c",
         "widgets/circle/sgl_circle.c",
+        "widgets/ring/sgl_ring.c",
+        "widgets/roller/sgl_roller.c",
         "widgets/arc/sgl_arc.c",
         "widgets/slider/sgl_slider.c",
         "widgets/progress/sgl_progress.c",
@@ -808,17 +991,22 @@ fn designer_log(app: &tauri::AppHandle, text: impl Into<String>) {
     let _ = app.emit("designer-build-log", text.into());
 }
 
-fn designer_run_gcc(args: &[String], app: &tauri::AppHandle) -> Result<(), String> {
-    let mut command = std::process::Command::new("gcc");
+/// 调用内置的 TinyCC；不再依赖系统 PATH 中的 gcc / MinGW。
+fn designer_run_tcc(
+    tcc: &std::path::Path,
+    args: &[String],
+    app: &tauri::AppHandle,
+) -> Result<(), String> {
+    let mut command = std::process::Command::new(tcc);
     command.args(args);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x08000000); // CREATE_NO_WINDOW
     }
-    let output = command
-        .output()
-        .map_err(|e| format!("无法启动 gcc，请确认已安装 MinGW 并加入 PATH：{}", e))?;
+    let output = command.output().map_err(|e| {
+        format!("无法启动内置 TCC 编译器（{}）：{}", tcc.display(), e)
+    })?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     for line in stdout.lines().chain(stderr.lines()) {
@@ -837,30 +1025,52 @@ fn designer_run_gcc(args: &[String], app: &tauri::AppHandle) -> Result<(), Strin
 }
 
 fn designer_compile(
+    tcc: &std::path::Path,
     source: &std::path::Path,
     object: &std::path::Path,
     includes: &[String],
     defines: &[String],
     app: &tauri::AppHandle,
 ) -> Result<(), String> {
+    // TinyCC 0.9.27 不是 GCC：SDL2 头文件靠 __GNUC__ 判断是否复用系统的 size_t，
+    // 且 __declspec/__cdecl 组合 TCC 无法解析，需要这三个兼容宏（实测 44 个源文件全部通过）。
+    // TCC 不支持 gcc 的 -O1 / -static-libgcc，故不再传这些参数，一行 C 代码也不必修改。
     let mut args: Vec<String> = vec![
         "-c".into(),
-        "-O1".into(),
         "-w".into(),
         "-DSDL_MAIN_HANDLED".into(),
+        "-D__GNUC__=4".into(),
+        "-DDECLSPEC=".into(),
+        "-DSDLCALL=".into(),
     ];
     args.extend(defines.iter().cloned());
     args.extend(includes.iter().cloned());
     args.push(source.to_string_lossy().into_owned());
     args.push("-o".into());
     args.push(object.to_string_lossy().into_owned());
-    args.push("-static-libgcc".into());
-    designer_run_gcc(&args, app).map_err(|e| {
+    designer_run_tcc(tcc, &args, app).map_err(|e| {
         let name = source.file_name().and_then(|n| n.to_str()).unwrap_or("source");
         let message = format!("编译失败: {}\n{}", name, e);
         designer_log(app, format!("[ERROR] {}", message));
         message
     })
+}
+
+/// 从实际的 SDL2.dll 生成 TCC 可用的导入定义（代替 gcc 的 -lSDL2 / libSDL2.dll.a）。
+fn designer_make_sdl_def(
+    tcc: &std::path::Path,
+    dll: &std::path::Path,
+    def: &std::path::Path,
+    app: &tauri::AppHandle,
+) -> Result<(), String> {
+    let args: Vec<String> = vec![
+        "-impdef".into(),
+        dll.to_string_lossy().into_owned(),
+        "-o".into(),
+        def.to_string_lossy().into_owned(),
+    ];
+    designer_run_tcc(tcc, &args, app)
+        .map_err(|e| format!("生成 SDL2 导入定义失败:\n{}", e))
 }
 
 fn designer_kill_running() {
@@ -895,6 +1105,109 @@ struct DesignerUiFontGroup {
     path: String,
     size: u32,
     chars: Vec<u32>,
+}
+
+/// 画布背景图片。前端已完成 Lanczos3 高质量缩放与 RGB565 转换，
+/// 这里只把像素数据还原成 sgl_pixmap_t 供仿真 / 导出工程使用。
+#[derive(serde::Deserialize, Clone)]
+struct DesignerBackgroundImage {
+    width: u16,
+    height: u16,
+    /// RGB565 小端字节流的 base64
+    pixels: String,
+}
+
+/// 轻量 base64 解码（避免为一张背景图引入额外依赖）。
+fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(input.len() / 4 * 3);
+    let mut acc: u32 = 0;
+    let mut bits = 0u32;
+    for ch in input.bytes() {
+        if ch == b'=' {
+            break;
+        }
+        if matches!(ch, b'\n' | b'\r' | b' ' | b'\t') {
+            continue;
+        }
+        let value = match ch {
+            b'A'..=b'Z' => ch - b'A',
+            b'a'..=b'z' => ch - b'a' + 26,
+            b'0'..=b'9' => ch - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return Err(format!("背景图片数据含非法 base64 字符: {}", ch)),
+        } as u32;
+        acc = (acc << 6) | value;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((acc >> bits) & 0xFF) as u8);
+        }
+    }
+    Ok(out)
+}
+
+fn designer_make_background_c(image: &DesignerBackgroundImage) -> Result<String, String> {
+    let width = image.width as usize;
+    let height = image.height as usize;
+    // sgl_pixmap_t 的宽高是 13 位位域
+    if width == 0 || height == 0 || width > 8191 || height > 8191 {
+        return Err("背景图片尺寸不合法".to_string());
+    }
+    let bytes = decode_base64(&image.pixels)?;
+    let expected = width
+        .checked_mul(height)
+        .and_then(|n| n.checked_mul(2))
+        .ok_or_else(|| "背景图片尺寸过大".to_string())?;
+    if bytes.len() != expected {
+        return Err(format!(
+            "背景图片数据长度不匹配：期望 {} 字节，实际 {} 字节",
+            expected,
+            bytes.len()
+        ));
+    }
+
+    let mut code = String::with_capacity(expected * 5 + 512);
+    code.push_str("/* Auto-generated by SGLToolKit UI Designer - canvas background image */\n");
+    code.push_str("/* RGB565 little-endian; the designer already resized it to the canvas. */\n");
+    code.push_str("#include <stdint.h>\n#include <sgl.h>\n\n");
+    code.push_str(&format!(
+        "static const uint8_t designer_bg_pixmap_data[{}] = {{\n",
+        expected
+    ));
+    for (index, byte) in bytes.iter().enumerate() {
+        if index % 24 == 0 {
+            code.push_str("    ");
+        }
+        code.push_str(&format!("0x{:02X}", byte));
+        if index + 1 < expected {
+            code.push(',');
+        }
+        if index % 24 == 23 || index + 1 == expected {
+            code.push('\n');
+        } else {
+            code.push(' ');
+        }
+    }
+    code.push_str("};\n\n");
+    code.push_str("const sgl_pixmap_t designer_bg_pixmap = {\n");
+    code.push_str(&format!("    .width = {},\n", width));
+    code.push_str(&format!("    .height = {},\n", height));
+    code.push_str("    .format = SGL_PIXMAP_FMT_RGB565,\n");
+    code.push_str("    .bitmap.array = designer_bg_pixmap_data,\n");
+    code.push_str("};\n");
+    Ok(code)
+}
+
+fn designer_write_background_c(
+    dir: &std::path::Path,
+    image: &DesignerBackgroundImage,
+) -> Result<std::path::PathBuf, String> {
+    let code = designer_make_background_c(image)?;
+    let path = dir.join("designer_bg_image.c");
+    std::fs::write(&path, code)
+        .map_err(|e| format!("写入 designer_bg_image.c 失败: {}", e))?;
+    Ok(path)
 }
 
 /// 调用内嵌的 sgl_font_conv，把同一字号下的多个图标字体合并为一个 C 字体文件。
@@ -947,11 +1260,11 @@ fn designer_make_icon_fonts(
 
         if let Some(app) = app {
             designer_log(app, format!("合并生成图标字体: designer_icons_{}.c（{}px，{} 个字体来源）", size, size, group.sources.len()));
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                command.creation_flags(0x08000000); // CREATE_NO_WINDOW
-            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x08000000); // CREATE_NO_WINDOW
         }
 
         let result = command
@@ -1082,27 +1395,40 @@ fn designer_build_and_run(
     title: &str,
     icon_groups: &[DesignerIconGroup],
     ui_fonts: &[DesignerUiFontGroup],
+    background: Option<&DesignerBackgroundImage>,
     app: &tauri::AppHandle,
 ) -> Result<String, String> {
-    let root = designer_repo_root();
-    if !root.join("sgl_src").is_dir() || !root.join("sgl_port").is_dir() {
-        return Err(format!(
-            "未找到 SGL 源码目录（{}），无法编译仿真",
-            root.display()
-        ));
+    // 释放 exe 内嵌的 TCC 工具链与 SGL 源码快照（内容一致时直接复用）
+    let runtime = designer_extract_runtime(Some(app))?;
+    let tcc = runtime.join("tcc").join("tcc.exe");
+    if !tcc.is_file() {
+        return Err(format!("内置 TCC 编译器缺失（{}）", tcc.display()));
     }
+    let root = designer_repo_root(app, &runtime.join("sgl"))?;
 
     designer_kill_running();
     designer_log(app, "========== 开始编译 SGL 仿真 ==========");
+    designer_log(app, "编译器: 内置 TinyCC 0.9.27（无需 gcc / MinGW / CMake / make）");
     designer_log(app, format!("工程目录: {}", root.display()));
+    designer_log(app, format!("编译器目录: {}", tcc.display()));
 
     let work = std::env::temp_dir().join("sgltoolkit_designer");
     let obj_dir = work.join("obj");
-    std::fs::create_dir_all(&obj_dir).map_err(|e| format!("创建仿真工作目录失败: {}", e))?;
+    designer_prepare_obj_dir(&obj_dir, &root)?;
 
     let ui_source = work.join("designer_ui.c");
     std::fs::write(&ui_source, code).map_err(|e| format!("写入设计器源码失败: {}", e))?;
     designer_log(app, "已生成 designer_ui.c");
+
+    // 画布背景图片：UI 源码里只是 extern 引用，真正的数据在这里单独生成一个 .c
+    let background_source = match background {
+        Some(image) => {
+            let path = designer_write_background_c(&work, image)?;
+            designer_log(app, "已生成 designer_bg_image.c（画布背景图片）");
+            Some(path)
+        }
+        None => None,
+    };
 
     // 先按字号合并生成图标字体，再一起参与编译链接
     let icon_font_sources = designer_make_icon_fonts(icon_groups, &work, Some(app))?;
@@ -1137,7 +1463,7 @@ fn designer_build_and_run(
         let object = obj_dir.join(designer_object_name(source, ""));
         if designer_needs_rebuild(source, &object) {
             designer_log(app, format!("[{}/{}] 编译 {}", index + 1, total, label));
-            designer_compile(source, &object, &includes, &[], app)?;
+            designer_compile(&tcc, source, &object, &includes, &[], app)?;
         } else {
             designer_log(app, format!("[{}/{}] 缓存 {}", index + 1, total, label));
         }
@@ -1148,12 +1474,12 @@ fn designer_build_and_run(
     designer_log(app, "编译 SDL 移植层 sgl_port_sdl2.c");
     let port_source = root.join("sgl_port").join("sgl_port_sdl2.c");
     let port_object = obj_dir.join("designer_port.o");
-    designer_compile(&port_source, &port_object, &includes, &defines, app)?;
+    designer_compile(&tcc, &port_source, &port_object, &includes, &defines, app)?;
     objects.push(port_object);
 
     designer_log(app, "编译设计器界面 designer_ui.c");
     let ui_object = obj_dir.join("designer_ui.o");
-    designer_compile(&ui_source, &ui_object, &includes, &[], app)?;
+    designer_compile(&tcc, &ui_source, &ui_object, &includes, &[], app)?;
     objects.push(ui_object);
 
     for source in &icon_font_sources {
@@ -1163,7 +1489,7 @@ fn designer_build_and_run(
             .unwrap_or("designer_icons");
         designer_log(app, format!("编译图标字体 {}.c", stem));
         let object = obj_dir.join(format!("{}.o", stem));
-        designer_compile(source, &object, &includes, &[], app)?;
+        designer_compile(&tcc, source, &object, &includes, &[], app)?;
         objects.push(object);
     }
 
@@ -1174,26 +1500,21 @@ fn designer_build_and_run(
             .unwrap_or("designer_ui_font");
         designer_log(app, format!("编译本地字体 {}.c", stem));
         let object = obj_dir.join(format!("{}.o", stem));
-        designer_compile(source, &object, &includes, &[], app)?;
+        designer_compile(&tcc, source, &object, &includes, &[], app)?;
         objects.push(object);
     }
 
-    let exe = work.join("sgl_designer_sim.exe");
-    let mut link_args: Vec<String> = objects
-        .iter()
-        .map(|p| p.to_string_lossy().into_owned())
-        .collect();
-    link_args.push("-o".into());
-    link_args.push(exe.to_string_lossy().into_owned());
-    link_args.push(format!("-L{}", root.join("sgl_port").join("sdl").join("lib").display()));
-    link_args.push("-lSDL2".into());
-    link_args.push("-lm".into());
-    link_args.push("-static-libgcc".into());
-    designer_log(app, "开始链接 sgl_designer_sim.exe");
-    designer_run_gcc(&link_args, app).map_err(|e| format!("链接失败:\n{}", e))?;
-    designer_log(app, "链接完成");
+    if let Some(source) = &background_source {
+        designer_log(app, "编译画布背景图片 designer_bg_image.c");
+        let object = obj_dir.join("designer_bg_image.o");
+        designer_compile(&tcc, source, &object, &includes, &[], app)?;
+        objects.push(object);
+    }
 
     let sdl_dll = root.join("sgl_port").join("sdl").join("bin").join("SDL2.dll");
+    if !sdl_dll.is_file() {
+        return Err(format!("未找到 SDL2.dll（{}）", sdl_dll.display()));
+    }
     let dll_dest = work.join("SDL2.dll");
     let need_copy = match (std::fs::metadata(&sdl_dll), std::fs::metadata(&dll_dest)) {
         (Ok(a), Ok(b)) => a.len() != b.len(),
@@ -1204,6 +1525,22 @@ fn designer_build_and_run(
         std::fs::copy(&sdl_dll, &dll_dest)
             .map_err(|e| format!("复制 SDL2.dll 失败: {}", e))?;
     }
+
+    // TCC 无法直接使用 gcc 的 libSDL2.dll.a，改用 -impdef 从实际的 DLL 生成导入定义
+    let sdl_def = work.join("SDL2.def");
+    designer_make_sdl_def(&tcc, &sdl_dll, &sdl_def, app)?;
+
+    let exe = work.join("sgl_designer_sim.exe");
+    let mut link_args: Vec<String> = objects
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    link_args.push(sdl_def.to_string_lossy().into_owned());
+    link_args.push("-o".into());
+    link_args.push(exe.to_string_lossy().into_owned());
+    designer_log(app, "开始链接 sgl_designer_sim.exe（内置 TCC）");
+    designer_run_tcc(&tcc, &link_args, app).map_err(|e| format!("链接失败:\n{}", e))?;
+    designer_log(app, "链接完成");
 
     let mut command = std::process::Command::new(&exe);
     command.current_dir(&work);
@@ -1232,11 +1569,14 @@ async fn designer_run_simulation(
     title: String,
     icon_groups: Option<Vec<DesignerIconGroup>>,
     ui_fonts: Option<Vec<DesignerUiFontGroup>>,
+    background: Option<DesignerBackgroundImage>,
 ) -> Result<String, String> {
     let groups = icon_groups.unwrap_or_default();
     let ui_fonts = ui_fonts.unwrap_or_default();
     tauri::async_runtime::spawn_blocking(move || {
-        let result = designer_build_and_run(&code, width, height, &title, &groups, &ui_fonts, &app);
+        let result = designer_build_and_run(
+            &code, width, height, &title, &groups, &ui_fonts, background.as_ref(), &app,
+        );
         match &result {
             Ok(message) => designer_log(&app, message.clone()),
             Err(err) => designer_log(&app, format!("[ERROR] {}", err)),
@@ -1282,10 +1622,201 @@ async fn designer_generate_ui_fonts(
     .map_err(|e| format!("本地字体生成任务失败: {}", e))?
 }
 
+/// 只取文件名，避免导出路径穿越；清洗掉不适合做 C 文件名的字符。
+fn designer_export_ui_file_name(raw: &str) -> String {
+    let base = std::path::Path::new(raw.trim())
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    let cleaned: String = base
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let stem = cleaned.trim_matches(|c| c == '_' || c == '-');
+    if stem.is_empty() {
+        "designer_ui.c".to_string()
+    } else {
+        format!("{}.c", stem)
+    }
+}
+
+/// 导出用的 SGL 配置内容：优先用配置页传来的文本（可能是尚未保存的编辑内容），
+/// 前端读取失败时回退到「真正参与仿真编译」的那份 sgl_config.h。
+fn designer_export_sgl_config(
+    app: Option<&tauri::AppHandle>,
+    provided: Option<&str>,
+) -> Option<String> {
+    if let Some(text) = provided {
+        if !text.trim().is_empty() {
+            return Some(text.to_string());
+        }
+    }
+    let app = app?;
+    let (config_path, _) = sgl_config_paths(app).ok()?;
+    let text = std::fs::read_to_string(config_path).ok()?;
+    if text.trim().is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+/// 一次性把 UI 源码、SGL 配置与「SGL 内置字体以外的字体 C 文件」写进用户选中的目录：
+///   1. UI 源码（工程名.c，内置点阵字体符号由用户自己的 SGL 工程提供）
+///   2. sgl_config.h（当前生效的 SGL 库配置，放到目标工程 sgl_src/ 下即可）
+///   3. 图标字体（按字号合并）与本地系统字体（按界面实际字符子集）
+/// SGL 自带的 `sgl_src/fonts/*.c` 与 `sgl_cfgfix.h` 不导出，避免与目标工程重复定义。
+fn designer_export_c_files_sync(
+    app: Option<&tauri::AppHandle>,
+    output_dir: &str,
+    ui_code: &str,
+    ui_file_name: &str,
+    icon_groups: &[DesignerIconGroup],
+    ui_fonts: &[DesignerUiFontGroup],
+    sgl_config: Option<&str>,
+    background: Option<&DesignerBackgroundImage>,
+) -> Result<Vec<String>, String> {
+    let out = std::path::Path::new(output_dir);
+    std::fs::create_dir_all(out).map_err(|e| format!("创建导出目录失败: {}", e))?;
+    if let Some(app) = app {
+        designer_log(app, format!("导出 C 文件到目录: {}", out.display()));
+    }
+
+    let name = designer_export_ui_file_name(ui_file_name);
+    let ui_path = out.join(&name);
+    std::fs::write(&ui_path, ui_code)
+        .map_err(|e| format!("写入 UI 源码 {} 失败: {}", name, e))?;
+    let mut files: Vec<std::path::PathBuf> = vec![ui_path];
+
+    // 背景图片数据与 UI 源码配套：目标工程要把 designer_bg_image.c 一起编译进去
+    if let Some(image) = background {
+        files.push(designer_write_background_c(out, image)?);
+    }
+
+    // SGL 配置与 UI 源码是配套的：目标工程用同一份 sgl_config.h 编译，
+    // 才能复现设计器仿真里的像素深度、焦点框、堆大小等行为。
+    let has_config = if let Some(config) = designer_export_sgl_config(app, sgl_config) {
+        let config_path = out.join("sgl_config.h");
+        std::fs::write(&config_path, &config)
+            .map_err(|e| format!("写入 sgl_config.h 失败: {}", e))?;
+        files.push(config_path);
+        true
+    } else {
+        if let Some(app) = app {
+            designer_log(app, "[WARN] 未找到 sgl_config.h，本次导出不含 SGL 配置".to_string());
+        }
+        false
+    };
+
+    // 只生成本工程新增的字体：内置点阵字体属于 SGL 工程自带，不复制也不生成。
+    files.extend(designer_make_icon_fonts(icon_groups, out, app)?);
+    files.extend(designer_make_ui_fonts(ui_fonts, out, app)?);
+
+    if let Some(app) = app {
+        designer_log(
+            app,
+            format!(
+                "导出完成，共 {} 个文件（{}）",
+                files.len(),
+                if has_config {
+                    "含 sgl_config.h，不含 SGL 内置字体"
+                } else {
+                    "不含 SGL 内置字体"
+                }
+            ),
+        );
+    }
+    Ok(files
+        .into_iter()
+        .map(|path| path.to_string_lossy().into_owned())
+        .collect())
+}
+
+/// 导出设计器 C 文件：调用方只需选择目录，所有文件都写到该目录下。
+/// sgl_config 由前端读取（含配置页未保存的编辑）；为 None 时后端自行从源码树读取。
+#[tauri::command]
+async fn designer_export_c_files(
+    app: tauri::AppHandle,
+    output_dir: String,
+    ui_code: String,
+    ui_file_name: String,
+    groups: Vec<DesignerIconGroup>,
+    ui_fonts: Vec<DesignerUiFontGroup>,
+    sgl_config: Option<String>,
+    background: Option<DesignerBackgroundImage>,
+) -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        designer_export_c_files_sync(
+            Some(&app),
+            &output_dir,
+            &ui_code,
+            &ui_file_name,
+            &groups,
+            &ui_fonts,
+            sgl_config.as_deref(),
+            background.as_ref(),
+        )
+    })
+    .await
+    .map_err(|e| format!("导出任务执行失败: {}", e))?
+}
+
 #[tauri::command]
 fn designer_stop_simulation() -> Result<(), String> {
     designer_kill_running();
     Ok(())
+}
+
+/// SGL 配置页数据：sgl_cfgfix.h 全文（所有宏的定义与默认值）+ 当前 sgl_config.h。
+#[derive(serde::Serialize)]
+struct SglConfigSnapshot {
+    config_path: String,
+    cfgfix: String,
+    config: String,
+    persisted: bool,
+}
+
+#[tauri::command]
+fn sgl_config_read(app: tauri::AppHandle) -> Result<SglConfigSnapshot, String> {
+    let (config_path, cfgfix_path) = sgl_config_paths(&app)?;
+    let cfgfix = std::fs::read_to_string(&cfgfix_path)
+        .map_err(|e| format!("读取 {} 失败: {}", cfgfix_path.display(), e))?;
+
+    // 直接读实际参与编译的那一份：用户手工编辑的内容也能如实显示，不被副本覆盖
+    let config = std::fs::read_to_string(&config_path).unwrap_or_default();
+    let persisted = sgl_config_backup_path(&app)
+        .map(|p| p.is_file())
+        .unwrap_or(false);
+    Ok(SglConfigSnapshot {
+        config_path: config_path.to_string_lossy().into_owned(),
+        cfgfix,
+        config,
+        persisted,
+    })
+}
+
+/// 保存 sgl_config.h：写入实际参与编译的源码树，并留一份持久副本。
+/// 无需手动清理 .o —— 下次仿真时编译器标记的内容指纹会强制全量重编。
+#[tauri::command]
+fn sgl_config_write(app: tauri::AppHandle, content: String) -> Result<String, String> {
+    let (config_path, _) = sgl_config_paths(&app)?;
+    std::fs::write(&config_path, &content)
+        .map_err(|e| format!("写入 {} 失败: {}", config_path.display(), e))?;
+    if let Some(backup) = sgl_config_backup_path(&app) {
+        if let Some(parent) = backup.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Err(e) = std::fs::write(&backup, &content) {
+            designer_log(&app, format!("[WARN] 保存 SGL 配置副本失败: {}", e));
+        }
+    }
+    Ok(config_path.to_string_lossy().into_owned())
 }
 
 #[cfg(test)]
@@ -1294,7 +1825,12 @@ mod tests {
     fn builtin_icon_fonts_are_embedded_and_extractable() {
         let fonts = super::list_builtin_icon_fonts().unwrap();
         assert_eq!(fonts.len(), super::BUILTIN_ICON_FONTS.len());
-        assert!(fonts.len() >= 16);
+        // 两款 Oil Crisis 图标字体已下线，剩余 15 款；这里防止误删其它内置字体
+        assert!(fonts.len() >= 15, "内置图标字体不应被误删");
+        assert!(
+            !fonts.iter().any(|f| f.file.to_ascii_lowercase().contains("oil crisis")),
+            "已下线的图标字体不应再打包"
+        );
         for (i, font) in fonts.iter().enumerate() {
             let (expected_file, expected_bytes) = super::BUILTIN_ICON_FONTS[i];
             assert_eq!(font.file, expected_file);
@@ -1368,6 +1904,181 @@ mod tests {
             }
         }
     }
+
+    /// SGL 内置点阵字体不导出；界面只引用内置字体时，目录里只应有 UI 文件。
+    #[test]
+    fn designer_export_skips_sgl_builtin_fonts() {
+        let out = std::env::temp_dir().join("sgltoolkit_export_test");
+        let _ = std::fs::remove_dir_all(&out);
+        let code = "void sgl_designer_ui_create(sgl_obj_t *parent) {\n\
+                    sgl_label_set_font(v, &consolas23);\n\
+                    sgl_button_set_font(b, &song23);\n}\n";
+        let files = super::designer_export_c_files_sync(
+            None,
+            out.to_str().unwrap(),
+            code,
+            "main_screen.c",
+            &[],
+            &[],
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(files.len(), 1, "只用到内置字体时不应额外导出任何字体文件");
+        assert!(files.iter().any(|p| p.ends_with("main_screen.c")), "UI 文件应导出");
+        assert!(
+            !files.iter().any(|p| p.contains("sgl_ascii_") || p.contains("sgl_icon_")),
+            "SGL 内置点阵字体不应导出"
+        );
+        assert!(out.join("main_screen.c").is_file());
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(&out);
+    }
+
+    /// 导出 C 代码时必须带上当前生效的 SGL 配置，且内容原样保留。
+    #[test]
+    fn designer_export_includes_sgl_config() {
+        let out = std::env::temp_dir().join("sgltoolkit_export_config_test");
+        let _ = std::fs::remove_dir_all(&out);
+        let config = "#ifndef __SGL_CONFIG_H__\n\
+                      #define __SGL_CONFIG_H__\n\
+                      #define CONFIG_SGL_FOCUSED_WIDTH 3\n\
+                      #define CONFIG_SGL_FBDEV_PIXEL_DEPTH 16\n\
+                      #endif\n";
+        let files = super::designer_export_c_files_sync(
+            None,
+            out.to_str().unwrap(),
+            "void sgl_designer_ui_create(sgl_obj_t *p) {}\n",
+            "main_screen.c",
+            &[],
+            &[],
+            Some(config),
+            None,
+        )
+        .unwrap();
+        assert_eq!(files.len(), 2, "UI 源码 + sgl_config.h");
+        assert!(files.iter().any(|p| p.ends_with("main_screen.c")));
+        assert!(files.iter().any(|p| p.ends_with("sgl_config.h")));
+        assert_eq!(
+            std::fs::read_to_string(out.join("sgl_config.h")).unwrap(),
+            config,
+            "导出的配置应与当前生效的 sgl_config.h 完全一致"
+        );
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 2);
+        let _ = std::fs::remove_dir_all(&out);
+    }
+
+    #[test]
+    fn designer_export_ui_name_is_sanitized() {
+        assert_eq!(super::designer_export_ui_file_name("my ui.c"), "my_ui.c");
+        assert_eq!(super::designer_export_ui_file_name("../evil"), "evil.c");
+        assert_eq!(super::designer_export_ui_file_name(""), "designer_ui.c");
+    }
+
+    /// UI 源码 + 合并图标字体应导出，内置点阵字体仍不导出。
+    #[test]
+    fn designer_export_covers_generated_fonts() {
+        if !cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+            return;
+        }
+        let icon = match super::list_builtin_icon_fonts().unwrap().into_iter().next() {
+            Some(font) => font,
+            None => return,
+        };
+        let out = std::env::temp_dir().join("sgltoolkit_export_all_test");
+        let _ = std::fs::remove_dir_all(&out);
+        let code = "extern const sgl_font_t designer_icons_24;\n\
+                    void sgl_designer_ui_create(sgl_obj_t *parent) {\n\
+                    sgl_label_set_font(v, &consolas23);\n}\n";
+        let groups = vec![super::DesignerIconGroup {
+            size: 24,
+            bpp: Some(4),
+            sources: vec![super::DesignerIconSource {
+                path: icon.path,
+                codes: vec![0x41],
+            }],
+        }];
+        let files = super::designer_export_c_files_sync(
+            None,
+            out.to_str().unwrap(),
+            code,
+            "main_screen.c",
+            &groups,
+            &[],
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(files.iter().any(|p| p.ends_with("main_screen.c")));
+        assert!(files.iter().any(|p| p.ends_with("designer_icons_24.c")));
+        assert!(
+            !files.iter().any(|p| p.ends_with("sgl_ascii_consolas23.c")),
+            "内置点阵字体不应导出"
+        );
+        assert!(out.join("designer_icons_24.c").is_file());
+        assert!(!out.join("sgl_ascii_consolas23.c").exists());
+        let _ = std::fs::remove_dir_all(&out);
+    }
+
+    #[test]
+    fn designer_background_c_is_generated() {
+        // "AAECAw==" 解码为 00 01 02 03，正好是 2x1 的 RGB565 小端像素
+        let image = super::DesignerBackgroundImage {
+            width: 2,
+            height: 1,
+            pixels: "AAECAw==".into(),
+        };
+        let code = super::designer_make_background_c(&image).unwrap();
+        assert!(code.contains("#include <sgl.h>"));
+        assert!(code.contains("static const uint8_t designer_bg_pixmap_data[4]"));
+        assert!(code.contains("0x00, 0x01, 0x02, 0x03"));
+        assert!(code.contains("const sgl_pixmap_t designer_bg_pixmap"));
+        assert!(code.contains(".width = 2,"));
+        assert!(code.contains(".height = 1,"));
+        assert!(code.contains(".format = SGL_PIXMAP_FMT_RGB565,"));
+        assert!(code.contains(".bitmap.array = designer_bg_pixmap_data,"));
+
+        let bad_size = super::DesignerBackgroundImage {
+            width: 3,
+            height: 1,
+            pixels: "AAECAw==".into(),
+        };
+        assert!(super::designer_make_background_c(&bad_size).is_err(), "像素数必须与宽高匹配");
+        let bad_base64 = super::DesignerBackgroundImage {
+            width: 2,
+            height: 1,
+            pixels: "!!!".into(),
+        };
+        assert!(super::designer_make_background_c(&bad_base64).is_err(), "非法 base64 应报错");
+    }
+
+    #[test]
+    fn designer_export_includes_background_image() {
+        let out = std::env::temp_dir().join("sgltoolkit_export_bg_test");
+        let _ = std::fs::remove_dir_all(&out);
+        let image = super::DesignerBackgroundImage {
+            width: 2,
+            height: 1,
+            pixels: "AAECAw==".into(),
+        };
+        let files = super::designer_export_c_files_sync(
+            None,
+            out.to_str().unwrap(),
+            "void sgl_designer_ui_create(sgl_obj_t *p) {}\n",
+            "main_screen.c",
+            &[],
+            &[],
+            None,
+            Some(&image),
+        )
+        .unwrap();
+        assert_eq!(files.len(), 2, "UI 源码 + 背景图片 C 文件");
+        assert!(files.iter().any(|p| p.ends_with("designer_bg_image.c")));
+        let text = std::fs::read_to_string(out.join("designer_bg_image.c")).unwrap();
+        assert!(text.contains("SGL_PIXMAP_FMT_RGB565"));
+        assert!(text.contains("designer_bg_pixmap_data[4]"));
+        let _ = std::fs::remove_dir_all(&out);
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -1376,7 +2087,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
-        .invoke_handler(tauri::generate_handler![greet, run_shell_command, get_file_size, list_system_fonts, list_builtin_icon_fonts, move_file, remove_file, run_ffmpeg_with_progress, read_file_as_base64, save_file, write_file, write_bin_file, write_file_chunk, write_bin_file_chunk, zip_files, designer_run_simulation, designer_generate_icon_fonts, designer_generate_ui_fonts, designer_stop_simulation])
+        .invoke_handler(tauri::generate_handler![greet, run_shell_command, get_file_size, list_system_fonts, list_builtin_icon_fonts, move_file, remove_file, run_ffmpeg_with_progress, read_file_as_base64, save_file, write_file, write_bin_file, write_file_chunk, write_bin_file_chunk, zip_files, designer_run_simulation, designer_generate_icon_fonts, designer_generate_ui_fonts, designer_export_c_files, designer_stop_simulation, sgl_config_read, sgl_config_write])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }

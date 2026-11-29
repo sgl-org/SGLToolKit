@@ -40,7 +40,7 @@ extern "C" {
 #define  SGL_SWITCH_COLOR             sgl_rgb(255, 255, 255)
 #define  SGL_SWITCH_BG_COLOR          sgl_rgb(0, 0, 0)
 #define  SGL_SWITCH_BORDER_COLOR      sgl_rgb(0, 0, 0)
-#define  SGL_SWITCH_BORDER_WIDTH      2
+#define  SGL_SWITCH_BORDER_WIDTH      0   /* no border by default; use sgl_switch_set_border_width() to enable */
 #define  SGL_SWITCH_ALPHA             255
 #define  SGL_SWITCH_RADIUS            0
 

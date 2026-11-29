@@ -540,6 +540,11 @@ void sgl_event_pos_input(int16_t x, int16_t y, bool flag)
 {
     static uint32_t start_ms;
     static bool touch;
+    /* MOTION 锚点：位移相对上一次「已发出的 MOTION」累积，而不是相对上一帧。
+     * curr_pos 每帧都会更新（供光标与点击判定），若直接用它判断阈值，则当
+     * 调用频率高、单帧位移小于阈值时会永远累积不过阈值，拖动滑块表现为
+     * 「一顿一顿跳 / 拖不动」。锚点只在真正发出 MOTION 后前进即可消除该问题。 */
+    static sgl_event_pos_t motion_anchor;
     const uint32_t tick = sgl_tick_get();
     int16_t dx, dy, pos_x = x, pos_y = y;
 
@@ -587,14 +592,19 @@ void sgl_event_pos_input(int16_t x, int16_t y, bool flag)
             touch = true;
             first_pos.x = pos_x; first_pos.y = pos_y;
             curr_pos = first_pos;
+            motion_anchor = first_pos;
             start_ms = tick;
             sgl_event_send_pos(first_pos, SGL_EVENT_PRESSED);
             SGL_LOG_INFO("Touch PRESSED: pos: %d, %d", pos_x, pos_y);
         }
         else {
-            dx = pos_x - curr_pos.x;
-            dy = pos_y - curr_pos.y;
+            /* 相对锚点累积位移：单帧位移不足阈值时锚点不动，位移逐帧累积，
+             * 跨过阈值才发一次 MOTION，避免高频调用下拖动被阈值吞掉。 */
+            dx = pos_x - motion_anchor.x;
+            dy = pos_y - motion_anchor.y;
             if (sgl_square_sum(dx, dy) > sgl_pow2(SGL_EVENT_MOVE_THRESHOLD)) {
+                motion_anchor.x = pos_x;
+                motion_anchor.y = pos_y;
                 curr_pos.x = pos_x;
                 curr_pos.y = pos_y;
                 sgl_event_send_pos(curr_pos, SGL_EVENT_MOTION);

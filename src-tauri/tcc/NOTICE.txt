@@ -1,0 +1,25 @@
+TinyCC (TCC) 0.9.27 win64 binaries
+====================================
+
+This directory contains a minimal, unmodified distribution of the TinyCC
+compiler used by SGLToolKit's designer to compile the SGL/SDL2 simulation.
+It is built into the application executable and extracted to a temporary
+directory at runtime. No external compiler (gcc / MinGW, CMake, make) is
+required.
+
+Files:
+  tcc.exe           TinyCC driver (x86_64 Windows)
+  libtcc.dll        TinyCC compiler library, required by tcc.exe
+  include/          TinyCC system headers (including winapi subset)
+  lib/              TinyCC startup objects and Windows import definitions
+  COPYING.LGPL-2.1.txt   Full text of the license
+
+License: GNU Lesser General Public License, version 2.1 (LGPL-2.1).
+TinyCC is Copyright (c) 2001-2017 Fabrice Bellard and the TinyCC contributors.
+
+Source code and original binary distribution:
+  https://bellard.org/tcc/
+  https://download.savannah.gnu.org/releases/tinycc/
+
+The complete corresponding source for these binaries is available from the
+URLs above, unchanged (tcc-0.9.27-win64-bin.zip / tcc-0.9.27.tar.bz2).

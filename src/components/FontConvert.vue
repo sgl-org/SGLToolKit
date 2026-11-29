@@ -670,6 +670,9 @@ async function loadBuiltinIconFonts() {
       const font = builtinIconFonts.value.find(f => f.file === file);
       if (font) await addIconFontFromPath(font.path, font.file, font.name, true, true);
     }
+    // 已下线的内置字体不应继续留在本机记录里
+    const available = saved.filter(file => builtinIconFonts.value.some(f => f.file === file));
+    localStorage.setItem('lastBuiltinIconFonts', JSON.stringify(available));
   } catch (err) {
     console.error('读取内置图标字体失败：', err);
     builtinIconFonts.value = [];

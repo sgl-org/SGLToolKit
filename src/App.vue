@@ -56,11 +56,10 @@ function switchMenu(path, index) {
 // =============================================
 // 🔥 主题切换 + 自动保存到本地（永久记忆）
 // =============================================
-function toggleTheme() {
-  document.documentElement.classList.toggle('dark', isDark.value)
-  // 每次切换都保存，下次打开自动用这个值
-  localStorage.setItem('isDark', isDark.value)
-}
+watch(isDark, (value) => {
+  document.documentElement.classList.toggle('dark', value)
+  localStorage.setItem('isDark', String(value))
+})
 </script>
 
 <template>
@@ -81,7 +80,7 @@ function toggleTheme() {
       <div class="sidebar-bottom">
         <div class="theme-control">
           <label class="android-switch">
-            <input type="checkbox" v-model="isDark" @change="toggleTheme" />
+            <input type="checkbox" v-model="isDark" />
             <span class="track"></span>
             <span class="thumb"></span>
           </label>

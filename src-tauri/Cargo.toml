@@ -21,6 +21,7 @@ custom-protocol = ["tauri/custom-protocol"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
+zip = "0.6.6"
 
 [dependencies]
 tauri = { version = "=2.11.0", features = [] }
