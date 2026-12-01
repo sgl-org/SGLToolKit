@@ -471,6 +471,59 @@ void sgl_dropdown_set_text_font(sgl_obj_t *obj, const sgl_font_t* font)
 }
 
 /**
+ * @brief set dropdown object's selected index (clamped to the option range)
+ * @param obj dropdown object
+ * @param index zero-based option index
+ */
+void sgl_dropdown_set_selected_index(sgl_obj_t *obj, int index)
+{
+    sgl_dropdown_t *dropdown = sgl_container_of(obj, sgl_dropdown_t, obj);
+
+    if (!dropdown->opt_text || dropdown->item_num == 0) {
+        dropdown->item_selected = -1;
+        dropdown->text_offset = 0;
+        return;
+    }
+    if (index < 0) index = 0;
+    if (index >= (int)dropdown->item_num) index = (int)dropdown->item_num - 1;
+
+    dropdown->item_selected = (int16_t)index;
+    dropdown->text_offset = (uint16_t)sgl_separated_option_get_offset(dropdown->opt_text, index);
+    sgl_obj_set_dirty(obj);
+}
+
+/**
+ * @brief set dropdown open/closed state and keep the object coords in sync
+ * @param obj dropdown object
+ * @param open true to expand the option list, false to collapse it
+ * @note must be called after set_size / set_text_font / set_option_* / set_visible_rows
+ */
+void sgl_dropdown_set_open(sgl_obj_t *obj, bool open)
+{
+    sgl_dropdown_t *dropdown = sgl_container_of(obj, sgl_dropdown_t, obj);
+    const int item_height = sgl_font_get_height(dropdown->font) + 2 * SGL_DROPDOWN_OPTION_SPACE;
+    const int visible_items = sgl_min((int)dropdown->item_num, (int)dropdown->max_visible_item);
+
+    /* option_h is the collapsed header height; the constructor only derives it
+     * lazily on the first draw, so initialise it here for a static first frame. */
+    if (dropdown->option_h == 0) {
+        /* option_h is uint8_t: clamp instead of silently wrapping tall headers */
+        dropdown->option_h = (uint8_t)sgl_min(255, (int)sgl_obj_get_height(obj));
+    }
+
+    dropdown->is_open = open ? 1 : 0;
+    if (dropdown->is_open) {
+        obj->coords.y2 = obj->coords.y1 + dropdown->option_h
+                       + visible_items * item_height;
+    } else {
+        obj->coords.y2 = obj->coords.y1 + dropdown->option_h - 1;
+        sgl_scroll_reset(&dropdown->sc);
+    }
+    sgl_dropdown_clamp_pos(dropdown, visible_items * item_height, item_height);
+    sgl_obj_set_dirty(obj);
+}
+
+/**
  * @brief get dropdown object's selected index
  * @param obj dropdown object
  * @return selected index

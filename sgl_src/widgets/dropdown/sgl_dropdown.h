@@ -140,6 +140,21 @@ void sgl_dropdown_set_text_color(sgl_obj_t *obj, sgl_color_t color);
 void sgl_dropdown_set_text_font(sgl_obj_t *obj, const sgl_font_t* font);
 
 /**
+ * @brief set dropdown object's selected index (clamped to the option range)
+ * @param obj dropdown object
+ * @param index zero-based option index
+ */
+void sgl_dropdown_set_selected_index(sgl_obj_t *obj, int index);
+
+/**
+ * @brief set dropdown open/closed state and keep the object coords in sync
+ * @param obj dropdown object
+ * @param open true to expand the option list, false to collapse it
+ * @note must be called after set_size / set_text_font / set_option_* / set_visible_rows
+ */
+void sgl_dropdown_set_open(sgl_obj_t *obj, bool open);
+
+/**
  * @brief get dropdown object's selected index
  * @param obj dropdown object
  * @return selected index

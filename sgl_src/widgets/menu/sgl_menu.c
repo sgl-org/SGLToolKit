@@ -217,6 +217,8 @@ static void sgl_menu_draw_page(sgl_menu_t *menu, sgl_surf_t *surf,
     int16_t item_y;
     uint16_t i;
     int16_t radius;
+    int16_t outer_radius;
+    int16_t menu_w, menu_h, d_min;
     sgl_area_t box;
     sgl_area_t clip;
     char buf[16];
@@ -234,12 +236,21 @@ static void sgl_menu_draw_page(sgl_menu_t *menu, sgl_surf_t *surf,
 
     /* the bar color fills the whole page: its rounded corners form the
      * outer corners of both the title bar and the softkey bar in one
-     * pass, so the two bars need no separate drawing */
+     * pass, so the two bars need no separate drawing. The outer radius is
+     * independent of the item card radius and is set by sgl_menu_set_radius(). */
+    outer_radius = menu->radius;
+    menu_w = (int16_t)(obj->coords.x2 - obj->coords.x1 + 1);
+    menu_h = (int16_t)(obj->coords.y2 - obj->coords.y1 + 1);
+    d_min = menu_w > menu_h ? menu_h : menu_w;
+    if (outer_radius < 0) outer_radius = 0;
+    if (outer_radius >= d_min / 2) {
+        outer_radius = (d_min & 1) ? d_min / 2 : (d_min - 1) / 2;
+    }
     box.x1 = x1;
     box.x2 = x2;
     box.y1 = y1;
     box.y2 = y2;
-    sgl_draw_fill_rect(surf, &obj->area, &box, radius, menu->title_bg_color, menu->alpha);
+    sgl_draw_fill_rect(surf, &obj->area, &box, outer_radius, menu->title_bg_color, menu->alpha);
 
     /* punch out the list area with the list color, the bars remain as
      * one continuous backdrop */
@@ -658,6 +669,7 @@ sgl_obj_t* sgl_menu_create(sgl_obj_t *parent, const sgl_menu_def_t *root)
     menu->card_color = sgl_color_mixer(menu->title_bg_color, menu->bg_color, 26);
     menu->card_border_color = sgl_color_mixer(menu->title_bg_color, menu->bg_color, 80);
     menu->sel_border_color = SGL_MENU_SEL_COLOR;
+    menu->radius = 0;
     menu->card_radius = 4;
     menu->card_border_w = 2;
     menu->card_hpad = 6;
@@ -855,6 +867,27 @@ void sgl_menu_set_selected_color(sgl_obj_t *obj, sgl_color_t color, sgl_color_t 
     sgl_menu_t *menu = (sgl_menu_t *)obj;
     menu->sel_color = color;
     menu->sel_text_color = text_color;
+    sgl_obj_set_dirty(obj);
+}
+
+/**
+ * @brief set the outer corner radius of the whole menu
+ * @param obj menu object
+ * @param radius outer corner radius, clamped to half of the shorter side
+ * @return none
+ */
+void sgl_menu_set_radius(sgl_obj_t *obj, int16_t radius)
+{
+    sgl_menu_t *menu = (sgl_menu_t *)obj;
+    int16_t w = (int16_t)(obj->coords.x2 - obj->coords.x1 + 1);
+    int16_t h = (int16_t)(obj->coords.y2 - obj->coords.y1 + 1);
+    int16_t d_min = w > h ? h : w;
+
+    if (radius < 0) radius = 0;
+    if (radius >= d_min / 2) {
+        radius = (d_min & 1) ? d_min / 2 : (d_min - 1) / 2;
+    }
+    menu->radius = radius & 0x0FFF;
     sgl_obj_set_dirty(obj);
 }
 

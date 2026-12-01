@@ -76,6 +76,45 @@ const CONFIG_META = {
   CONFIG_SGL_FONT_SGL_ICON_PLAYER32: { group: 'extra', label: 'SGL 播放器图标字体 32', type: 'bool', default: '1' },
 }
 
+/* 设计器内置点阵字体 -> sgl_config.h 里的编译开关。用到字体却没打开宏时会报未定义符号。 */
+export const BUILTIN_FONT_MACROS = {
+  consolas14: 'CONFIG_SGL_FONT_CONSOLAS14',
+  consolas23: 'CONFIG_SGL_FONT_CONSOLAS23',
+  consolas24: 'CONFIG_SGL_FONT_CONSOLAS24',
+  consolas32: 'CONFIG_SGL_FONT_CONSOLAS32',
+  song23: 'CONFIG_SGL_FONT_SONG23',
+}
+
+/**
+ * 把界面用到的内置字体宏自动改成 1。
+ * @param {string} configText 现有 sgl_config.h 文本（可为空）
+ * @param {string[]} fonts 设计器中实际使用的内置字体 key
+ * @returns {{ text: string, enabled: string[] }} 新文本与被改动的宏名
+ */
+export function enableBuiltinFontMacros(configText, fonts = []) {
+  const macros = [...new Set(fonts.map((font) => BUILTIN_FONT_MACROS[font]).filter(Boolean))]
+  let text = String(configText ?? '')
+  const enabled = []
+  for (const macro of macros) {
+    const re = new RegExp(`^(\\s*#\\s*define\\s+${macro}\\s+)(\\S+)(.*)$`, 'm')
+    const match = text.match(re)
+    if (match) {
+      if (stripOuterParens(match[2]) === '1') continue
+      text = text.replace(re, (_line, head, _value, tail) => `${head}1${tail}`)
+      enabled.push(macro)
+      continue
+    }
+    // 头文件里没有该宏（精简配置）时补在 #endif 之前
+    const line = `#define ${macro.padEnd(46)} 1  /* auto enabled: used by designer widgets */`
+    const end = text.lastIndexOf('#endif')
+    text = end >= 0
+      ? `${text.slice(0, end)}${line}\n${text.slice(end)}`
+      : `${text.replace(/\s*$/, '')}\n${line}\n`
+    enabled.push(macro)
+  }
+  return { text, enabled }
+}
+
 /** 去掉包住整个值的一层或多层括号，`sgl_rgb(...)` 这类函数调用不受影响。 */
 export function stripOuterParens(value) {
   let s = String(value ?? '').trim()

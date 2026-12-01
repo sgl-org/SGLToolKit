@@ -27,34 +27,34 @@
 #define CONFIG_SGL_DIRTY_AREA_NUM_MAX                  16  /* Max dirty regions for partial refresh */
 #define CONFIG_SGL_DIRTY_AREA_TRACE                    0  /* Dirty region debug trace */
 #define CONFIG_SGL_DIRTY_AREA_TRACE_COLOR              sgl_rgb(0, 0, 0)  /* Dirty region debug trace color */
-#define CONFIG_SGL_PIXMAP_BILINEAR_INTERP              1  /* Pixmap bilinear interpolation */
+#define CONFIG_SGL_PIXMAP_BILINEAR_INTERP              0  /* Pixmap bilinear interpolation */
 #define CONFIG_SGL_IMG_BUFFER_LINES                    1  /* External image line buffer size in lines, 0=auto (use full height) */
 
 /* ---- Monitor & logging ---- */
-#define CONFIG_SGL_MONITOR_TRACE                       1  /* Monitor debug trace */
+#define CONFIG_SGL_MONITOR_TRACE                       0  /* Monitor debug trace */
 #define CONFIG_SGL_MONITOR_BG_COLOR                    SGL_COLOR_BLACK  /* Monitor background */
 #define CONFIG_SGL_MONITOR_TEXT_COLOR                  SGL_COLOR_WHITE  /* Monitor text */
 #define CONFIG_SGL_MONITOR_ALPHA                       128  /* Monitor page alpha */
 #define CONFIG_SGL_LOG_LEVEL                           0  /* 0=off, 1=error, 2=warning, 3=info, 4=trace */
-#define CONFIG_SGL_LOG_COLOR                           1  /* Colored log output */
+#define CONFIG_SGL_LOG_COLOR                           0  /* Colored log output */
 #define CONFIG_SGL_SNPRINTF_FLOAT                      0  /* Enable float format support of sgl_snprintf */
 
 /* ---- Memory & objects ---- */
 #define CONFIG_SGL_OBJ_USE_NAME                        0  /* Enable object name support */
-#define CONFIG_SGL_HEAP_ALGO                           mtlsf  /* Heap allocation algorithm */
+#define CONFIG_SGL_HEAP_ALGO                           lwmem  /* Heap allocation algorithm */
 #define CONFIG_SGL_HEAP_MEMORY_SIZE                    10240  /* GUI heap size (bytes) */
 #define CONFIG_SGL_TLSF_INDEX_MAX                      13  /* Max font link index */
 
 /* ---- Built-in fonts ---- */
 #define CONFIG_SGL_FONT_COMPRESSED                     0  /* Enable font compression */
-#define CONFIG_SGL_FONT_SMALL_TABLE                    0  /* Use small font table */
-#define CONFIG_SGL_FLASH_FONT                          1  /* Support font bitmap stored in external flash */
+#define CONFIG_SGL_FONT_SMALL_TABLE                    1  /* Use small font table */
+#define CONFIG_SGL_FLASH_FONT                          0  /* Support font bitmap stored in external flash */
 #define CONFIG_SGL_FLASH_FONT_CACHE_SIZE               1024  /* Read ahead window (bytes) of the external flash font bitmap */
-#define CONFIG_SGL_FONT_SONG23                         1  /* Enable Song23 font */
+#define CONFIG_SGL_FONT_SONG23                         0  /* Enable Song23 font */
 #define CONFIG_SGL_FONT_CONSOLAS14                     1  /* Enable Consolas14 font */
-#define CONFIG_SGL_FONT_CONSOLAS23                     1  /* Enable Consolas23 font */
+#define CONFIG_SGL_FONT_CONSOLAS23                     0  /* Enable Consolas23 font */
 #define CONFIG_SGL_FONT_CONSOLAS24                     1  /* Enable Consolas24 font */
-#define CONFIG_SGL_FONT_CONSOLAS32                     1  /* Enable Consolas32 font */
+#define CONFIG_SGL_FONT_CONSOLAS32                     0  /* Enable Consolas32 font */
 
 /* ---- Project specific macros ---- */
 #define CONFIG_SGL_FONT_CONSOLAS24_COMPRESS            1  /* not defined in sgl_cfgfix.h, kept from the project */

@@ -160,6 +160,7 @@ typedef struct sgl_menu {
     sgl_color_t      card_color;         /* rounded item card background  */
     sgl_color_t      card_border_color;  /* idle rounded card border      */
     sgl_color_t      sel_border_color;   /* selected card border color    */
+    int16_t          radius;             /* outer corner radius of the menu */
     int16_t          card_radius;        /* rounded item card radius      */
     uint8_t          card_border_w;      /* selected card border width    */
     uint8_t          card_hpad;          /* horizontal card inset         */
@@ -269,6 +270,14 @@ void sgl_menu_set_title_color(sgl_obj_t *obj, sgl_color_t color, sgl_color_t tex
  * @return none
  */
 void sgl_menu_set_selected_color(sgl_obj_t *obj, sgl_color_t color, sgl_color_t text_color);
+
+/**
+ * @brief set the outer corner radius of the whole menu
+ * @param obj menu object
+ * @param radius outer corner radius, clamped to half of the shorter side
+ * @return none
+ */
+void sgl_menu_set_radius(sgl_obj_t *obj, int16_t radius);
 
 /**
  * @brief set the alpha of the menu

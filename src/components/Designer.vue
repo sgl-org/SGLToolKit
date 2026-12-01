@@ -15,6 +15,11 @@ import {
   generateC,
   collectIconGroups,
   collectUiFontGroups,
+  collectBuiltinFonts,
+  syncAllWidgetParents,
+  collectChildWidgets,
+  isWidgetDescendant,
+  widgetClipInsets,
   isIconWidget,
   isCircularWidget,
   normalizeCircularSize,
@@ -34,8 +39,30 @@ import {
   switchMaxMargin,
   clampSwitchMargin,
   normalizeSwitchMargin,
+  scopeGeometry,
+  scopeChannelPath,
+  barcodeGeometry,
+  menuPages,
+  menuGeometry,
+  menuFontHeight,
+  createMenuPages,
+  MENU_MAX_PAGES,
+  calendarGeometry,
+  TABLE_COL_MAX,
+  TABLE_ALIGN_OPTIONS,
+  normalizeTableData,
+  tableGeometry,
+  stepperGeometry,
+  dropdownGeometry,
+  tabviewGeometry,
+  tabviewTabs,
+  tabviewPageCount,
+  tabviewActivePage,
+  TABVIEW_TAB_MAX,
 } from '../utils/sglDesigner'
-import { createConfigItems, buildConfigHeader } from '../utils/sglConfig'
+import { createConfigItems, buildConfigHeader, enableBuiltinFontMacros } from '../utils/sglConfig'
+import { normalizeImageFile } from '../utils/iconFile'
+import { encodeIconBitmap, decodeIconBitmap } from '../utils/iconPixmap'
 import {
   backgroundTargetSize,
   adaptBackgroundRgba,
@@ -172,11 +199,144 @@ let paletteDragState = null
 let paletteGhost = null
 let suppressPaletteClick = false
 
-const VISUAL_WIDGETS = ['slider', 'progress', 'bar', 'arc', 'ring']
+const VISUAL_WIDGETS = ['slider', 'progress', 'bar', 'arc', 'ring', 'scope', 'barcode', 'menu', 'calendar', 'table', 'stepper', 'dropdown', 'tabview']
 const PRIMARY_WIDGETS = PALETTE.filter((type) => !VISUAL_WIDGETS.includes(type))
 
 const generatedCode = computed(() => generateC(project))
 const selectedWidget = computed(() => project.widgets.find((w) => w.id === selectedId.value) || null)
+
+/* 选中控件挂在标签页下时，允许指定它属于哪一页；画布只显示标签页当前页上的控件 */
+const selectedTabviewParent = computed(() => {
+  const widget = selectedWidget.value
+  if (!widget?.parentId) return null
+  const parent = project.widgets.find((item) => item.id === widget.parentId)
+  return parent && parent.type === 'tabview' ? parent : null
+})
+const selectedTabviewPages = computed(() => (selectedTabviewParent.value ? tabviewTabs(selectedTabviewParent.value.tabs) : []))
+
+/* 可选的父控件：排除自己和自己的后代（否则会形成环），隐藏控件不参与生成也不能当父控件 */
+const parentWidgetOptions = computed(() => {
+  const widget = selectedWidget.value
+  if (!widget) return []
+  const excluded = new Set([widget.id])
+  let grew = true
+  while (grew) {
+    grew = false
+    for (const item of project.widgets) {
+      if (!excluded.has(item.id) && item.parentId && excluded.has(item.parentId)) {
+        excluded.add(item.id)
+        grew = true
+      }
+    }
+  }
+  return project.widgets
+    .filter((item) => !item.hidden && !excluded.has(item.id))
+    .map((item) => ({ value: item.id, label: item.name || item.type }))
+})
+
+function onParentWidgetChange(event) {
+  const widget = selectedWidget.value
+  if (!widget) return
+  const id = String(event.target.value || '')
+  widget.parentManual = true
+  widget.parentId = id
+  const parent = id ? project.widgets.find((item) => item.id === id) : null
+  widget.parentPage = parent && parent.type === 'tabview' ? tabviewActivePage(parent) : 0
+  pushHistory()
+}
+
+/* 拾取父控件：进入后点击画布上的任意控件即可设为父控件，Esc / 空白处取消 */
+const parentPickMode = ref(false)
+
+function cancelParentPick() {
+  parentPickMode.value = false
+}
+
+function toggleParentPick() {
+  if (parentPickMode.value) {
+    cancelParentPick()
+    return
+  }
+  if (!selectedWidget.value) return
+  parentPickMode.value = true
+  setMessage('点击画布上的控件，将其设为当前控件的父控件（Esc 取消）', 'info')
+}
+
+function applyPickedParent(target) {
+  const widget = selectedWidget.value
+  if (!widget || !target) {
+    cancelParentPick()
+    return
+  }
+  if (target.id === widget.id) {
+    setMessage('不能把控件自己设为父控件，请点击其它控件', 'error')
+    return
+  }
+  if (isWidgetDescendant(project.widgets, target, widget)) {
+    setMessage('不能把该控件的子控件设为父控件（会形成循环）', 'error')
+    return
+  }
+  if (target.hidden) {
+    setMessage('隐藏的控件不能作为父控件', 'error')
+    return
+  }
+  widget.parentManual = true
+  widget.parentId = target.id
+  widget.parentPage = target.type === 'tabview' ? tabviewActivePage(target) : 0
+  cancelParentPick()
+  pushHistory()
+  setMessage(`已将 ${widget.name} 的父控件设为 ${target.name}`, 'success')
+}
+
+function onCanvasMouseDown(event) {
+  const target = event.target
+  const onWidget = target?.closest?.('.ds-widget')
+  if (parentPickMode.value) {
+    if (!onWidget) {
+      event.preventDefault()
+      cancelParentPick()
+      setMessage('已取消父控件拾取', 'info')
+    }
+    return
+  }
+  // 保持原有行为：点击画布本身（非控件、非辅助层）取消选择
+  if (target === canvasRef.value) clearSelection()
+}
+
+function onViewportMouseDown() {
+  if (parentPickMode.value) {
+    cancelParentPick()
+    setMessage('已取消父控件拾取', 'info')
+    return
+  }
+  clearSelection()
+}
+
+function widgetOnActivePage(widget) {
+  if (!widget?.parentId) return true
+  const parent = project.widgets.find((item) => item.id === widget.parentId)
+  if (!parent || parent.type !== 'tabview') return true
+  if (tabviewPageCount(parent) <= 0) return true
+  return (Number(widget.parentPage) || 0) === tabviewActivePage(parent)
+}
+
+function onParentPageChange(event) {
+  const widget = selectedWidget.value
+  if (!widget) return
+  const count = selectedTabviewPages.value.length
+  widget.parentPage = clampNumber(event.target.value, 0, Math.max(0, count - 1), 0)
+  pushHistory()
+}
+
+/* 画布上点击标签栏页签：切换标签页当前页，便于查看 / 编辑各页控件 */
+function onTabviewCellClick(widget, index) {
+  const count = tabviewPageCount(widget)
+  if (count <= 0) return
+  const page = Math.min(Math.max(index, 0), count - 1)
+  if (tabviewActivePage(widget) === page) return
+  widget.active = page
+  pushHistory()
+}
 
 const fontOptions = computed(() => [
   ...FONT_OPTIONS,
@@ -292,6 +452,8 @@ function pushHistory() {
     clearTimeout(historyTimer)
     historyTimer = null
   }
+  // 落点/层级/尺寸变化后，统一刷新「标签页 -> 子控件」的父子关系
+  syncAllWidgetParents(project.widgets)
   const snap = snapshot()
   if (historyIndex >= 0 && history[historyIndex] === snap) return
   history = history.slice(0, historyIndex + 1)
@@ -386,6 +548,8 @@ function normalizeProject(data) {
           }))
       : [],
   }
+  // 导入 / 撤销 / 恢复历史后按几何重算父子关系：标签页上方的控件挂到标签页下
+  syncAllWidgetParents(next.widgets)
   next.width = clampNumber(next.width, 64, 4096, 320)
   next.height = clampNumber(next.height, 64, 4096, 240)
   if (!next.bgColor) next.bgColor = '#101118'
@@ -411,6 +575,7 @@ function replaceProject(data) {
   const next = normalizeProject(data)
   Object.keys(project).forEach((key) => delete project[key])
   Object.assign(project, next)
+  syncMenuIconUrls()
   syncScreenPreset()
 }
 
@@ -920,7 +1085,15 @@ function widgetInnerStyle(widget) {
   return {
     width: `${Math.max(1, widget.w)}px`,
     height: `${Math.max(1, widget.h)}px`,
+    // 与 SGL 一致：超出父控件（标签页为页面内容区）的部分不显示
+    clipPath: widgetClipPath(widget) || undefined,
   }
+}
+
+function widgetClipPath(widget) {
+  const insets = widgetClipInsets(widget, project.widgets, project.fonts)
+  if (!insets) return ''
+  return `inset(${insets.top}px ${insets.right}px ${insets.bottom}px ${insets.left}px)`
 }
 
 /* ---------------- 预览辅助 ---------------- */
@@ -1117,6 +1290,397 @@ function barFillStyle(widget) {
   }
 }
 
+/* 波形图：背景/边框、四等分网格、逐通道波形全部取自 scopeGeometry 的 C 几何。
+ * 画布要为每条网格线和每个通道各取一次数据，这里按控件全部相关属性做轻量缓存。 */
+const scopeViewCache = new Map()
+
+function scopeView(widget) {
+  const key = [
+    widget.id, widget.w, widget.h, widget.channelCount, widget.previewWave,
+    widget.cycles, widget.amplitude, widget.vMin, widget.vMax,
+    widget.bgColor, widget.gridColor, widget.gridDashed, widget.borderColor,
+    widget.borderWidth, widget.radius, widget.alpha,
+    ...[1, 2, 3, 4].flatMap((i) => [widget[`ch${i}Color`], widget[`ch${i}Width`]]),
+  ].join('|')
+  const cached = scopeViewCache.get(key)
+  if (cached) return cached
+  const g = scopeGeometry(widget)
+  const view = {
+    w: g.w,
+    h: g.h,
+    border: g.border,
+    radius: g.radius,
+    bgColor: g.bgColor,
+    borderColor: g.borderColor,
+    gridColor: g.gridColor,
+    gridOpacity: g.gridOpacity,
+    gridLines: g.gridLines,
+    channels: g.samples.map((_, ch) => ({
+      key: ch,
+      d: scopeChannelPath(g, ch),
+      color: g.colors[ch],
+      opacity: g.alpha / 255,
+    })),
+  }
+  if (scopeViewCache.size > 8) scopeViewCache.clear()
+  scopeViewCache.set(key, view)
+  return view
+}
+
+/* 菜单：静态首帧的标题栏、卡片、箭头、页码与滚动条全部取自 menuGeometry()，
+ * 属性面板编辑页面树后 key 会随之变化，画布立即重绘。 */
+const menuViewCache = new Map()
+const menuIconUrls = reactive({})
+const menuIconRevision = ref(0)
+const menuIconBusy = ref(false)
+
+function menuView(widget) {
+  const key = JSON.stringify([
+    widget.id, widget.w, widget.h, widget.font, fontPx(widget.font),
+    menuIconRevision.value, menuPages(widget),
+    widget.bgColor, widget.textColor, widget.titleBgColor, widget.titleTextColor,
+    widget.selColor, widget.selTextColor, widget.cardColor, widget.cardBorderColor,
+    widget.selBorderColor, widget.cardRadius, widget.cardBorderWidth, widget.radius, widget.alpha,
+  ])
+  const cached = menuViewCache.get(key)
+  if (cached) return cached
+  const view = menuGeometry(widget, project.fonts, menuIconPreviewMap())
+  if (menuViewCache.size > 8) menuViewCache.clear()
+  menuViewCache.set(key, view)
+  return view
+}
+
+/* ---------------- 菜单项图标资源 ---------------- */
+
+/** 把工程里保存的 ARGB8565 位图解码成画布可直接显示的 PNG data URL。 */
+function ensureMenuIconUrl(asset) {
+  if (menuIconUrls[asset.id]) return menuIconUrls[asset.id]
+  const rgba = decodeIconBitmap(base64ToBytes(asset.pixels), asset.width, asset.height, 'ARGB8565')
+  const canvas = document.createElement('canvas')
+  canvas.width = asset.width
+  canvas.height = asset.height
+  const context = canvas.getContext('2d')
+  if (!context) throw new Error('无法创建图标预览画布')
+  context.putImageData(new ImageData(new Uint8ClampedArray(rgba), asset.width, asset.height), 0, 0)
+  const url = canvas.toDataURL('image/png')
+  menuIconUrls[asset.id] = url
+  return url
+}
+
+function menuIconPreviewMap() {
+  const map = {}
+  for (const asset of Array.isArray(project.menuIcons) ? project.menuIcons : []) {
+    const width = Math.round(Number(asset?.width) || 0)
+    const height = Math.round(Number(asset?.height) || 0)
+    if (!asset?.id || !menuIconUrls[asset.id] || width <= 0 || height <= 0) continue
+    map[asset.id] = { url: menuIconUrls[asset.id], width, height }
+  }
+  return map
+}
+
+/** 工程整体替换（导入 / 撤销 / 新建）后重建预览缓存。 */
+function syncMenuIconUrls() {
+  Object.keys(menuIconUrls).forEach((key) => delete menuIconUrls[key])
+  for (const asset of Array.isArray(project.menuIcons) ? project.menuIcons : []) {
+    const width = Math.round(Number(asset?.width) || 0)
+    const height = Math.round(Number(asset?.height) || 0)
+    if (!asset?.id || !asset.pixels || width <= 0 || height <= 0) continue
+    try {
+      ensureMenuIconUrl(asset)
+    } catch (err) {
+      console.warn('菜单图标预览解码失败', asset.id, err)
+    }
+  }
+  menuIconRevision.value++
+}
+
+function bytesToBase64(bytes) {
+  let binary = ''
+  const chunk = 0x8000
+  for (let offset = 0; offset < bytes.length; offset += chunk) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(offset, offset + chunk))
+  }
+  return btoa(binary)
+}
+
+/** 读取图片并按 SGL 的 ARGB8565 图标格式转换，自动缩放到菜单卡片可用高度。 */
+async function chooseMenuItemIcon(pageIndex, itemIndex) {
+  if (menuIconBusy.value) return
+  let selected
+  try {
+    selected = await open({
+      title: '选择菜单项图标',
+      multiple: false,
+      filters: [{ name: '图片', extensions: ['png', 'jpg', 'jpeg', 'bmp', 'webp', 'gif', 'ico', 'cur', 'icns'] }],
+    })
+  } catch (err) {
+    setMessage(`选择图标失败：${err}`, 'error')
+    return
+  }
+  if (!selected) return
+  const path = Array.isArray(selected) ? selected[0] : selected
+  const name = String(path).split(/[\\/]/).pop() || '菜单图标'
+  menuIconBusy.value = true
+  await nextTick()
+  let objectUrl = ''
+  try {
+    const base64 = await invoke('read_file_as_base64', { path })
+    const normalized = await normalizeImageFile(base64ToBytes(base64), name)
+    let width = normalized.width
+    let height = normalized.height
+    let rgba = normalized.rgba
+    if (!rgba || !width || !height) {
+      objectUrl = URL.createObjectURL(new Blob([normalized.bytes], { type: normalized.mime || 'image/png' }))
+      const image = new Image()
+      image.src = objectUrl
+      await image.decode()
+      width = image.naturalWidth
+      height = image.naturalHeight
+      const source = document.createElement('canvas')
+      source.width = width
+      source.height = height
+      const sourceContext = source.getContext('2d', { willReadFrequently: true })
+      if (!sourceContext) throw new Error('无法读取图标像素')
+      sourceContext.drawImage(image, 0, 0)
+      rgba = sourceContext.getImageData(0, 0, width, height).data
+    }
+    if (!width || !height) throw new Error('图片尺寸无效')
+
+    const maxHeight = Math.max(8, Math.min(64, menuFontHeight(selectedWidget.value, project.fonts)))
+    const maxWidth = 64
+    if (height > maxHeight || width > maxWidth) {
+      const scale = Math.min(maxHeight / height, maxWidth / width)
+      const scaledWidth = Math.max(1, Math.round(width * scale))
+      const scaledHeight = Math.max(1, Math.round(height * scale))
+      const source = document.createElement('canvas')
+      source.width = width
+      source.height = height
+      source.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(rgba), width, height), 0, 0)
+      const scaled = document.createElement('canvas')
+      scaled.width = scaledWidth
+      scaled.height = scaledHeight
+      const context = scaled.getContext('2d', { willReadFrequently: true })
+      context.imageSmoothingEnabled = true
+      context.imageSmoothingQuality = 'high'
+      context.drawImage(source, 0, 0, scaledWidth, scaledHeight)
+      rgba = context.getImageData(0, 0, scaledWidth, scaledHeight).data
+      width = scaledWidth
+      height = scaledHeight
+    }
+
+    const bitmap = encodeIconBitmap(rgba, width, height, 'ARGB8565')
+    const asset = {
+      id: `mi${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`,
+      name, width, height,
+      format: 'ARGB8565',
+      pixels: bytesToBase64(bitmap),
+    }
+    if (!Array.isArray(project.menuIcons)) project.menuIcons = []
+    project.menuIcons.push(asset)
+    menuEditorPages()[pageIndex].items[itemIndex].iconId = asset.id
+    ensureMenuIconUrl(asset)
+    menuIconRevision.value++
+    pushHistory()
+    setMessage(`菜单项图标已设置：${name} · ${width}×${height} ARGB8565`, 'success')
+  } catch (err) {
+    setMessage(`设置菜单项图标失败：${err}`, 'error')
+  } finally {
+    if (objectUrl) URL.revokeObjectURL(objectUrl)
+    menuIconBusy.value = false
+  }
+}
+
+function clearMenuItemIcon(pageIndex, itemIndex) {
+  menuEditorPages()[pageIndex].items[itemIndex].iconId = ''
+  pushHistory()
+}
+
+/* ---------------- 表格属性编辑 ---------------- */
+
+function tableEditorData(widget) {
+  return normalizeTableData(widget)
+}
+
+function onTableCellInput(rowIndex, colIndex, event) {
+  const widget = selectedWidget.value
+  if (!widget) return
+  const data = normalizeTableData(widget)
+  if (!data.cells[rowIndex] || colIndex >= data.cols) return
+  data.cells[rowIndex][colIndex] = event.target.value
+  widget.cells = data.cells
+  scheduleHistory()
+}
+
+function addTableRow() {
+  const widget = selectedWidget.value
+  if (!widget) return
+  const data = normalizeTableData(widget)
+  data.cells.push(Array.from({ length: data.cols }, () => ''))
+  widget.cells = data.cells
+  pushHistory()
+}
+
+function removeTableRow(rowIndex) {
+  const widget = selectedWidget.value
+  if (!widget) return
+  const data = normalizeTableData(widget)
+  if (data.cells.length <= 1) return
+  data.cells.splice(rowIndex, 1)
+  widget.cells = data.cells
+  if (Number(widget.selRow) >= data.cells.length) widget.selRow = -1
+  pushHistory()
+}
+
+function changeTableCols(delta) {
+  const widget = selectedWidget.value
+  if (!widget) return
+  const data = normalizeTableData(widget)
+  const cols = Math.min(TABLE_COL_MAX, Math.max(1, data.cols + delta))
+  if (cols === data.cols) return
+  widget.cols = cols
+  widget.cells = data.cells.map((row) => Array.from({ length: cols }, (_, col) => row[col] || ''))
+  widget.colWidths = Array.from({ length: cols }, (_, col) => data.colWidths[col] || 0)
+  widget.colAligns = Array.from({ length: cols }, (_, col) => data.colAligns[col] || 'left')
+  pushHistory()
+}
+
+function onTableColWidth(colIndex, event) {
+  const widget = selectedWidget.value
+  if (!widget) return
+  const data = normalizeTableData(widget)
+  if (colIndex >= data.cols) return
+  data.colWidths[colIndex] = clampNumber(event.target.value, 0, 65535, 0)
+  widget.colWidths = data.colWidths
+  scheduleHistory()
+}
+
+function onTableColAlign(colIndex, event) {
+  const widget = selectedWidget.value
+  if (!widget) return
+  const data = normalizeTableData(widget)
+  if (colIndex >= data.cols) return
+  data.colAligns[colIndex] = event.target.value
+  widget.colAligns = data.colAligns
+  pushHistory()
+}
+
+/* ---------------- 日历首帧视图 ---------------- */
+
+const calendarViewCache = new Map()
+
+function calendarView(widget) {
+  const key = JSON.stringify([
+    widget.id, widget.w, widget.h, widget.font, fontPx(widget.font),
+    widget.year, widget.month, widget.day,
+    widget.todayEnabled, widget.todayYear, widget.todayMonth, widget.todayDay,
+    widget.bgColor, widget.textColor, widget.weekdayColor, widget.otherMonthColor,
+    widget.highlightColor, widget.selTextColor, widget.alpha,
+  ])
+  const cached = calendarViewCache.get(key)
+  if (cached) return cached
+  const view = calendarGeometry(widget, project.fonts)
+  if (calendarViewCache.size > 8) calendarViewCache.clear()
+  calendarViewCache.set(key, view)
+  return view
+}
+
+/* ---------------- 条形码首帧视图 ---------------- */
+
+const barcodeViewCache = new Map()
+
+function barcodeView(widget) {
+  const key = JSON.stringify([
+    widget.id, widget.w, widget.h, widget.text, widget.codeSet, widget.font, fontPx(widget.font),
+    widget.showText, widget.align, widget.moduleWidth, widget.moduleMax, widget.quietZone,
+    widget.barHeight, widget.bgColor, widget.barColor, widget.alpha, widget.radius,
+  ])
+  const cached = barcodeViewCache.get(key)
+  if (cached) return cached
+  const view = barcodeGeometry(widget, project.fonts)
+  if (barcodeViewCache.size > 8) barcodeViewCache.clear()
+  barcodeViewCache.set(key, view)
+  return view
+}
+
+/* ---------------- 表格首帧视图 ---------------- */
+
+const tableViewCache = new Map()
+
+function tableView(widget) {
+  const data = normalizeTableData(widget)
+  const key = JSON.stringify([
+    widget.id, widget.w, widget.h, widget.font, fontPx(widget.font),
+    data, widget.header, widget.zebra, widget.selRow, widget.rowHeight,
+    widget.pad, widget.lineWidth, widget.borderWidth, widget.radius,
+    widget.bgColor, widget.headerColor, widget.lineColor, widget.borderColor,
+    widget.textColor, widget.selColor, widget.selTextColor, widget.alpha,
+  ])
+  const cached = tableViewCache.get(key)
+  if (cached) return cached
+  const view = tableGeometry(widget, project.fonts)
+  if (tableViewCache.size > 8) tableViewCache.clear()
+  tableViewCache.set(key, view)
+  return view
+}
+
+/* ---------------- 步进器首帧视图 ---------------- */
+
+const stepperViewCache = new Map()
+
+function stepperView(widget) {
+  const key = JSON.stringify([
+    widget.id, widget.w, widget.h, widget.value, widget.minValue, widget.maxValue,
+    widget.step, widget.decimals, widget.wrap, widget.font, fontPx(widget.font),
+    widget.bgColor, widget.btnColor, widget.btnPressColor, widget.textColor,
+    widget.signColor, widget.signPressColor, widget.signDisColor,
+    widget.borderColor, widget.borderWidth, widget.radius,
+  ])
+  const cached = stepperViewCache.get(key)
+  if (cached) return cached
+  const view = stepperGeometry(widget, project.fonts)
+  if (stepperViewCache.size > 8) stepperViewCache.clear()
+  stepperViewCache.set(key, view)
+  return view
+}
+
+/* ---------------- 下拉框首帧视图 ---------------- */
+
+const dropdownViewCache = new Map()
+
+function dropdownView(widget) {
+  const key = JSON.stringify([
+    widget.id, widget.w, widget.h, widget.options, widget.selected,
+    widget.visibleRows, widget.isOpen, widget.font, fontPx(widget.font),
+    widget.bgColor, widget.textColor, widget.borderColor, widget.selColor,
+    widget.borderWidth, widget.radius, widget.alpha,
+  ])
+  const cached = dropdownViewCache.get(key)
+  if (cached) return cached
+  const view = dropdownGeometry(widget, project.fonts)
+  if (dropdownViewCache.size > 8) dropdownViewCache.clear()
+  dropdownViewCache.set(key, view)
+  return view
+}
+
+/* ---------------- 标签页首帧视图 ---------------- */
+
+const tabviewViewCache = new Map()
+
+function tabviewView(widget) {
+  const key = JSON.stringify([
+    widget.id, widget.w, widget.h, widget.tabs, widget.active,
+    widget.font, fontPx(widget.font), widget.barHeight,
+    widget.bgColor, widget.borderColor, widget.textColor, widget.textActiveColor,
+    widget.borderWidth, widget.radius, widget.alpha,
+  ])
+  const cached = tabviewViewCache.get(key)
+  if (cached) return cached
+  const view = tabviewGeometry(widget, project.fonts)
+  if (tabviewViewCache.size > 8) tabviewViewCache.clear()
+  tabviewViewCache.set(key, view)
+  return view
+}
+
 /* ---------------- 选择 / 拖拽 / 缩放 ---------------- */
 
 function isSelected(widget) {
@@ -1134,6 +1698,7 @@ function syncPrimarySelection() {
 }
 
 function selectWidget(id, event) {
+  if (parentPickMode.value) cancelParentPick()
   if (!id) {
     clearSelection()
     return
@@ -1162,6 +1727,7 @@ function selectWidget(id, event) {
 }
 
 function clearSelection() {
+  if (parentPickMode.value) cancelParentPick()
   selectedId.value = null
   selectedIds.value = []
 }
@@ -1178,6 +1744,13 @@ function selectAllWidgets() {
 
 function startDrag(event, widget, handle) {
   if (event.button !== 0 || busy.value) return
+  if (parentPickMode.value) {
+    // 拾取父控件模式下，点击控件不进入拖动，而是把它设为当前控件的父控件
+    event.preventDefault()
+    event.stopPropagation()
+    applyPickedParent(widget)
+    return
+  }
   event.preventDefault()
   event.stopPropagation()
 
@@ -1194,6 +1767,13 @@ function startDrag(event, widget, handle) {
       originals.set(item.id, { x: item.x, y: item.y, w: item.w, h: item.h })
     }
   })
+  // 拖动标签页时，挂在它下面的控件要跟着一起移动（保持相对位置）
+  const followers = new Map()
+  if (!handle) {
+    collectChildWidgets(project.widgets, ids).forEach(({ widget: child, anchorId }) => {
+      followers.set(child.id, { x: child.x, y: child.y, w: child.w, h: child.h, anchorId })
+    })
+  }
   dragState = {
     ids,
     primaryId: widget.id,
@@ -1201,10 +1781,24 @@ function startDrag(event, widget, handle) {
     startX: event.clientX,
     startY: event.clientY,
     originals,
+    followers,
     moved: false,
   }
   window.addEventListener('mousemove', onDragMove)
   window.addEventListener('mouseup', onDragEnd)
+}
+
+/** 按父控件（选中集合里的祖先）的实际位移同步跟随控件。 */
+function syncDragFollowers() {
+  if (!dragState) return
+  dragState.followers.forEach((orig, id) => {
+    const child = project.widgets.find((w) => w.id === id)
+    const anchor = project.widgets.find((w) => w.id === orig.anchorId)
+    const anchorOrig = dragState.originals.get(orig.anchorId)
+    if (!child || !anchor || !anchorOrig) return
+    child.x = orig.x + (anchor.x - anchorOrig.x)
+    child.y = orig.y + (anchor.y - anchorOrig.y)
+  })
 }
 
 function onDragMove(event) {
@@ -1225,6 +1819,7 @@ function onDragMove(event) {
       widget.x = clamp(snap(orig.x + dx), 0, maxX)
       widget.y = clamp(snap(orig.y + dy), 0, maxY)
     })
+    syncDragFollowers()
     return
   }
 
@@ -1334,6 +1929,8 @@ function onDragEnd() {
         if (widget) snapWidgetToGrid(widget)
       })
     }
+    // 对齐网格后重新按父控件位移贴回跟随控件，避免相对位置漂移
+    syncDragFollowers()
     pushHistory()
   }
   dragState = null
@@ -1562,6 +2159,81 @@ function onFieldInput(field, event) {
     if (field.key === 'margin') selectedWidget.value.margin = clampSwitchMargin(value, selectedWidget.value.h)
     else normalizeSwitchMargin(selectedWidget.value)
   }
+  scheduleHistory()
+}
+
+function menuEditorPages() {
+  const widget = selectedWidget.value
+  if (!widget) return []
+  if (!Array.isArray(widget.pages)) widget.pages = createMenuPages()
+  return widget.pages
+}
+
+function menuTargetOptions(widget, currentId) {
+  return menuPages(widget)
+    .filter((page) => page.id !== currentId)
+    .map((page) => ({ value: page.id, label: page.title || page.id }))
+}
+
+function onMenuPageTitleInput(pageIndex, event) {
+  menuEditorPages()[pageIndex].title = event.target.value
+  scheduleHistory()
+}
+
+function addMenuPage() {
+  const pages = menuEditorPages()
+  if (pages.length >= MENU_MAX_PAGES) return
+  pages.push({
+    id: `page${Date.now().toString(36)}${pages.length}`,
+    title: `页面 ${pages.length + 1}`,
+    items: [{ text: '菜单项', type: 'action', iconId: '' }],
+  })
+  scheduleHistory()
+}
+
+function removeMenuPage(pageIndex) {
+  if (pageIndex <= 0) return
+  const pages = menuEditorPages()
+  const removedId = pages[pageIndex].id
+  pages.splice(pageIndex, 1)
+  // 子页面被删掉后，指向它的条目退回普通动作项，避免悬空引用
+  pages.forEach((page) => page.items.forEach((item) => {
+    if (item.type === 'submenu' && item.target === removedId) item.type = 'action'
+  }))
+  scheduleHistory()
+}
+
+function addMenuItem(pageIndex) {
+  menuEditorPages()[pageIndex].items.push({ text: '菜单项', type: 'action', iconId: '' })
+  scheduleHistory()
+}
+
+function removeMenuItem(pageIndex, itemIndex) {
+  menuEditorPages()[pageIndex].items.splice(itemIndex, 1)
+  scheduleHistory()
+}
+
+function onMenuItemInput(pageIndex, itemIndex, event) {
+  menuEditorPages()[pageIndex].items[itemIndex].text = event.target.value
+  scheduleHistory()
+}
+
+function onMenuItemType(pageIndex, itemIndex, event) {
+  const pages = menuEditorPages()
+  const page = pages[pageIndex]
+  const item = page.items[itemIndex]
+  item.type = event.target.value
+  if (item.type === 'submenu') {
+    const candidate = pages.find((other) => other.id !== page.id)
+    item.target = candidate ? candidate.id : ''
+  } else {
+    item.target = ''
+  }
+  scheduleHistory()
+}
+
+function onMenuSubmenuTarget(pageIndex, itemIndex, event) {
+  menuEditorPages()[pageIndex].items[itemIndex].target = event.target.value
   scheduleHistory()
 }
 
@@ -1896,13 +2568,24 @@ async function importProjectFile() {
   }
 }
 
+/* 记录自动开启内置字体宏的结果，导出提示里复用 */
+function noteEnabledFonts(enabled) {
+  if (!enabled.length) return ''
+  logConsole(`已自动开启内置字体配置：${enabled.join('、')}`, 'info')
+  return '（已自动开启用到的内置字体）'
+}
+
 /* 导出 C 代码时一并带上 SGL 配置：优先用配置页里当前编辑的内容（含未保存修改），
- * 否则读取真正参与仿真编译的 sgl_config.h；读取失败时交给 Rust 侧从源码树兜底。 */
+ * 否则读取真正参与仿真编译的 sgl_config.h；读取失败时交给 Rust 侧从源码树兜底。
+ * 界面用到的内置点阵字体必须在配置里打开对应宏，否则目标工程编译会报未定义符号。 */
 async function resolveSglConfigForExport() {
+  const fonts = collectBuiltinFonts(project)
   const dialog = sglConfigDialogRef.value
   if (typeof dialog?.currentHeader === 'function' && dialog.isDirty()) {
     if (dialog.hasErrors()) throw new Error('SGL 配置中有不合法的值，请先修正后再导出')
-    return { content: dialog.currentHeader(), note: '（含配置页未保存的修改）' }
+    const { text, enabled } = enableBuiltinFontMacros(dialog.currentHeader(), fonts)
+    const fontNote = noteEnabledFonts(enabled)
+    return { content: text, note: `${fontNote}（含配置页未保存的修改）` }
   }
   try {
     const data = await invoke('sgl_config_read')
@@ -1910,10 +2593,29 @@ async function resolveSglConfigForExport() {
     const content = data.config?.trim()
       ? data.config
       : buildConfigHeader(createConfigItems(data.cfgfix || '', ''))
-    return { content, note: '' }
+    const { text, enabled } = enableBuiltinFontMacros(content, fonts)
+    return { content: text, note: noteEnabledFonts(enabled) }
   } catch (err) {
     logConsole(`读取 SGL 配置失败，导出时将由后端读取源码树中的 sgl_config.h：${err}`, 'info')
     return { content: null, note: '' }
+  }
+}
+
+/* 运行仿真前把用到的内置字体宏写进实际参与编译的 sgl_config.h，避免链接缺字体符号。 */
+async function ensureBuiltinFontConfig() {
+  const fonts = collectBuiltinFonts(project)
+  if (!fonts.length) return
+  try {
+    const data = await invoke('sgl_config_read')
+    const content = data.config?.trim()
+      ? data.config
+      : buildConfigHeader(createConfigItems(data.cfgfix || '', ''))
+    const { text, enabled } = enableBuiltinFontMacros(content, fonts)
+    if (!enabled.length) return
+    await invoke('sgl_config_write', { content: text })
+    logConsole(`已自动开启内置字体配置：${enabled.join('、')}`, 'info')
+  } catch (err) {
+    logConsole(`自动开启内置字体配置失败，仿真仍会继续：${err}`, 'error')
   }
 }
 
@@ -1998,6 +2700,8 @@ async function runSimulation() {
     const iconGroups = collectIconGroups(project, resolveIconPath)
     const uiFonts = collectUiFontGroups(project)
     const background = backgroundPayload()
+    // 用到的内置字体必须先写进 sgl_config.h，否则仿真链接会报字体符号未定义
+    await ensureBuiltinFontConfig()
     // 编译进度与启动结果由 Rust 通过 designer-build-log 实时写入底部「编译」面板，
     // 不在画布上方弹出「编译完成」等提示
     await invoke('designer_run_simulation', {
@@ -2037,6 +2741,12 @@ function isEditableTarget(target) {
 
 function onKeyDown(event) {
   if (isEditableTarget(event.target)) return
+  if (parentPickMode.value && event.key === 'Escape') {
+    event.preventDefault()
+    cancelParentPick()
+    setMessage('已取消父控件拾取', 'info')
+    return
+  }
   const mod = event.ctrlKey || event.metaKey
   if (mod && event.key.toLowerCase() === 'z') {
     event.preventDefault()
@@ -2863,7 +3573,7 @@ watch(
           <span class="ds-commandbar-spacer"></span>
           <span class="ds-cmd-meta">{{ selectionCount ? `已选择 ${selectionCount} 个控件` : '单击选择，Ctrl / Shift 多选，Ctrl + A 全选' }}</span>
         </div>
-        <section ref="viewportRef" class="ds-canvas-viewport" @mousedown.self="clearSelection">
+        <section ref="viewportRef" class="ds-canvas-viewport" @mousedown.self="onViewportMouseDown">
           <div class="ds-stage-column">
             <div class="ds-screen-tab">
               <span class="ds-screen-dot"></span>
@@ -2874,9 +3584,10 @@ watch(
               <div
                 ref="canvasRef"
                 class="ds-canvas"
+                :class="{ 'ds-pick-parent': parentPickMode }"
                 :style="canvasStyle"
                 @mousemove="onCanvasMouseMove"
-                @mousedown.self="clearSelection"
+                @mousedown="onCanvasMouseDown"
               >
                 <div
                   v-if="gridEnabled"
@@ -2885,14 +3596,18 @@ watch(
                 ></div>
                 <div
                   v-for="(widget, widgetIndex) in project.widgets"
-                  v-show="!widget.hidden"
+                  v-show="!widget.hidden && widgetOnActivePage(widget)"
                   :key="widget.id"
                   class="ds-widget"
                   :class="{ selected: isSelected(widget) }"
                   :style="widgetBoxStyle(widget, widgetIndex)"
                   @mousedown="startDrag($event, widget, '')"
                 >
-                  <div class="ds-widget-inner" :style="widgetInnerStyle(widget)">
+                  <div
+                    class="ds-widget-inner"
+                    :class="{ 'ds-widget-inner-dropdown': widget.type === 'dropdown' && dropdownView(widget).isOpen }"
+                    :style="widgetInnerStyle(widget)"
+                  >
                     <div
                       v-if="widget.type === 'label' && !isIconWidget(widget)"
                       class="pv-label"
@@ -3006,6 +3721,733 @@ watch(
                     >
                       <div class="pv-bar-fill" :style="barFillStyle(widget)"></div>
                     </div>
+
+                    <svg
+                      v-else-if="widget.type === 'scope'"
+                      class="pv-scope"
+                      :viewBox="`0 0 ${Math.max(1, widget.w)} ${Math.max(1, widget.h)}`"
+                      preserveAspectRatio="none"
+                    >
+                      <rect
+                        x="0"
+                        y="0"
+                        :width="scopeView(widget).w"
+                        :height="scopeView(widget).h"
+                        :rx="scopeView(widget).radius"
+                        :fill="scopeView(widget).bgColor"
+                      />
+                      <rect
+                        v-if="scopeView(widget).border > 0"
+                        :x="scopeView(widget).border / 2"
+                        :y="scopeView(widget).border / 2"
+                        :width="scopeView(widget).w - scopeView(widget).border"
+                        :height="scopeView(widget).h - scopeView(widget).border"
+                        :rx="Math.max(0, scopeView(widget).radius - scopeView(widget).border)"
+                        fill="none"
+                        :stroke="scopeView(widget).borderColor"
+                        :stroke-width="scopeView(widget).border"
+                      />
+                      <line
+                        v-for="(line, lineIndex) in scopeView(widget).gridLines"
+                        :key="`scope-grid-${lineIndex}`"
+                        :x1="line.x1"
+                        :y1="line.y1"
+                        :x2="line.x2"
+                        :y2="line.y2"
+                        :stroke="scopeView(widget).gridColor"
+                        :stroke-opacity="scopeView(widget).gridOpacity"
+                        :stroke-dasharray="line.dashed ? '3 3' : null"
+                        stroke-width="1"
+                      />
+                      <path
+                        v-for="channel in scopeView(widget).channels"
+                        :key="`scope-ch-${channel.key}`"
+                        :d="channel.d"
+                        :fill="channel.color"
+                        :fill-opacity="channel.opacity"
+                      />
+                    </svg>
+
+                    <svg
+                      v-else-if="widget.type === 'menu'"
+                      class="pv-menu"
+                      :style="{ '--text-family': fontFamily(widget.font) }"
+                      :viewBox="`0 0 ${Math.max(1, widget.w)} ${Math.max(1, widget.h)}`"
+                      preserveAspectRatio="none"
+                    >
+                      <defs>
+                        <clipPath :id="`menu-clip-${widget.id}`">
+                          <rect
+                            x="0"
+                            :y="menuView(widget).listTop"
+                            :width="menuView(widget).w"
+                            :height="Math.max(0, menuView(widget).listBottom - menuView(widget).listTop)"
+                          />
+                        </clipPath>
+                      </defs>
+                      <rect
+                        x="0"
+                        y="0"
+                        :width="menuView(widget).w"
+                        :height="menuView(widget).h"
+                        :rx="menuView(widget).outerRadius"
+                        :fill="menuView(widget).titleBgColor"
+                        :fill-opacity="menuView(widget).alpha / 255"
+                      />
+                      <rect
+                        x="0"
+                        :y="menuView(widget).listTop"
+                        :width="menuView(widget).w"
+                        :height="Math.max(0, menuView(widget).listBottom - menuView(widget).listTop)"
+                        :fill="menuView(widget).bgColor"
+                        :fill-opacity="menuView(widget).alpha / 255"
+                      />
+                      <g :clip-path="`url(#menu-clip-${widget.id})`">
+                        <g v-for="row in menuView(widget).rows" :key="`menu-row-${row.index}`">
+                          <rect
+                            :x="row.card.x"
+                            :y="row.card.y"
+                            :width="row.card.w"
+                            :height="row.card.h"
+                            :rx="row.card.radius"
+                            :fill="row.selected ? menuView(widget).selColor : menuView(widget).cardColor"
+                            :stroke="row.selected ? menuView(widget).selBorderColor : menuView(widget).cardBorderColor"
+                            :stroke-width="row.selected ? menuView(widget).cardBorderWidth : 1"
+                          />
+                          <image
+                            v-if="row.icon"
+                            :x="row.icon.x"
+                            :y="row.icon.y"
+                            :width="row.icon.w"
+                            :height="row.icon.h"
+                            :href="row.icon.url"
+                            preserveAspectRatio="none"
+                          />
+                          <text
+                            class="pv-menu-text"
+                            :x="row.textX"
+                            :y="row.textY"
+                            dominant-baseline="text-before-edge"
+                            :font-size="menuView(widget).fontH"
+                            :fill="row.selected ? menuView(widget).selTextColor : menuView(widget).textColor"
+                          >{{ row.item.text }}</text>
+                          <path
+                            v-if="row.arrow"
+                            :d="`M${row.arrow.x} ${row.arrow.y}l${row.arrow.size} ${row.arrow.size}l-${row.arrow.size} ${row.arrow.size}`"
+                            fill="none"
+                            :stroke="row.selected ? menuView(widget).selTextColor : menuView(widget).textColor"
+                            stroke-width="2"
+                          />
+                        </g>
+                        <rect
+                          v-if="menuView(widget).scrollbar"
+                          :x="menuView(widget).scrollbar.x"
+                          :y="menuView(widget).scrollbar.y"
+                          :width="menuView(widget).scrollbar.w"
+                          :height="menuView(widget).scrollbar.h"
+                          :rx="menuView(widget).scrollbar.radius"
+                          :fill="menuView(widget).titleBgColor"
+                        />
+                      </g>
+                      <text
+                        class="pv-menu-text"
+                        x="6"
+                        y="3"
+                        dominant-baseline="text-before-edge"
+                        :font-size="menuView(widget).fontH"
+                        :fill="menuView(widget).titleTextColor"
+                      >{{ menuView(widget).pageTitle }}</text>
+                      <text
+                        class="pv-menu-text"
+                        :x="menuView(widget).counterX"
+                        y="3"
+                        dominant-baseline="text-before-edge"
+                        :font-size="menuView(widget).fontH"
+                        :fill="menuView(widget).titleTextColor"
+                      >{{ menuView(widget).counter }}</text>
+                      <text
+                        class="pv-menu-text"
+                        x="6"
+                        :y="menuView(widget).softY"
+                        dominant-baseline="text-before-edge"
+                        :font-size="menuView(widget).fontH"
+                        :fill="menuView(widget).titleTextColor"
+                      >Select</text>
+                      <text
+                        class="pv-menu-text"
+                        :x="menuView(widget).rightX"
+                        :y="menuView(widget).softY"
+                        dominant-baseline="text-before-edge"
+                        :font-size="menuView(widget).fontH"
+                        :fill="menuView(widget).titleTextColor"
+                      >{{ menuView(widget).rightText }}</text>
+                    </svg>
+
+                    <svg
+                      v-else-if="widget.type === 'calendar'"
+                      class="pv-calendar"
+                      :style="{ '--text-family': fontFamily(widget.font) }"
+                      :viewBox="`0 0 ${Math.max(1, widget.w)} ${Math.max(1, widget.h)}`"
+                      preserveAspectRatio="none"
+                    >
+                      <rect
+                        x="0"
+                        y="0"
+                        :width="calendarView(widget).w"
+                        :height="calendarView(widget).h"
+                        :fill="calendarView(widget).colors.bg"
+                        :fill-opacity="calendarView(widget).alpha / 255"
+                      />
+                      <!-- 日期网格：先画每格背景与高亮，再画星期行与表头覆盖溢出像素 -->
+                      <g v-for="cell in calendarView(widget).cells" :key="`cal-cell-${cell.index}`">
+                        <rect
+                          :x="cell.x"
+                          :y="cell.y"
+                          :width="cell.w"
+                          :height="cell.h"
+                          :fill="calendarView(widget).colors.bg"
+                          :fill-opacity="calendarView(widget).alpha / 255"
+                        />
+                        <circle
+                          v-if="cell.selected"
+                          :cx="cell.cx + 0.5"
+                          :cy="cell.cy + 0.5"
+                          :r="cell.radius"
+                          :fill="calendarView(widget).colors.highlight"
+                          :fill-opacity="calendarView(widget).alpha / 255"
+                        />
+                        <circle
+                          v-else-if="cell.today"
+                          :cx="cell.cx + 0.5"
+                          :cy="cell.cy + 0.5"
+                          :r="Math.max(1, cell.radius - 1)"
+                          fill="none"
+                          :stroke="calendarView(widget).colors.highlight"
+                          stroke-width="2"
+                          :stroke-opacity="calendarView(widget).alpha / 255"
+                        />
+                        <text
+                          class="pv-calendar-text"
+                          :x="cell.textX"
+                          :y="cell.textY"
+                          dominant-baseline="text-before-edge"
+                          :font-size="calendarView(widget).fontH"
+                          :fill="cell.color"
+                          :fill-opacity="calendarView(widget).alpha / 255"
+                        >{{ cell.text }}</text>
+                      </g>
+                      <!-- 星期行 -->
+                      <rect
+                        x="0"
+                        :y="calendarView(widget).headH"
+                        :width="calendarView(widget).w"
+                        :height="calendarView(widget).weekH"
+                        :fill="calendarView(widget).colors.bg"
+                        :fill-opacity="calendarView(widget).alpha / 255"
+                      />
+                      <text
+                        v-for="(week, wi) in calendarView(widget).weekNames"
+                        :key="`cal-week-${wi}`"
+                        class="pv-calendar-text"
+                        :x="week.x"
+                        :y="week.y"
+                        dominant-baseline="text-before-edge"
+                        :font-size="calendarView(widget).fontH"
+                        :fill="calendarView(widget).colors.weekday"
+                        :fill-opacity="calendarView(widget).alpha / 255"
+                      >{{ week.text }}</text>
+                      <!-- 表头：年月标题 + 左右箭头 -->
+                      <rect
+                        x="0"
+                        y="0"
+                        :width="calendarView(widget).w"
+                        :height="calendarView(widget).headH"
+                        :fill="calendarView(widget).colors.bg"
+                        :fill-opacity="calendarView(widget).alpha / 255"
+                      />
+                      <text
+                        class="pv-calendar-text"
+                        :x="calendarView(widget).title.x"
+                        :y="calendarView(widget).title.y"
+                        dominant-baseline="text-before-edge"
+                        :font-size="calendarView(widget).fontH"
+                        :fill="calendarView(widget).colors.text"
+                        :fill-opacity="calendarView(widget).alpha / 255"
+                      >{{ calendarView(widget).title.text }}</text>
+                      <path
+                        :d="`M${calendarView(widget).arrows.left.x + calendarView(widget).arrows.left.size} ${calendarView(widget).arrows.left.y}L${calendarView(widget).arrows.left.x} ${calendarView(widget).arrows.left.y + calendarView(widget).arrows.left.size}L${calendarView(widget).arrows.left.x + calendarView(widget).arrows.left.size} ${calendarView(widget).arrows.left.y + 2 * calendarView(widget).arrows.left.size}`"
+                        fill="none"
+                        :stroke="calendarView(widget).colors.highlight"
+                        stroke-width="2"
+                        :stroke-opacity="calendarView(widget).alpha / 255"
+                      />
+                      <path
+                        :d="`M${calendarView(widget).arrows.right.x} ${calendarView(widget).arrows.right.y}L${calendarView(widget).arrows.right.x + calendarView(widget).arrows.right.size} ${calendarView(widget).arrows.right.y + calendarView(widget).arrows.right.size}L${calendarView(widget).arrows.right.x} ${calendarView(widget).arrows.right.y + 2 * calendarView(widget).arrows.right.size}`"
+                        fill="none"
+                        :stroke="calendarView(widget).colors.highlight"
+                        stroke-width="2"
+                        :stroke-opacity="calendarView(widget).alpha / 255"
+                      />
+                    </svg>
+
+                    <svg
+                      v-else-if="widget.type === 'barcode'"
+                      class="pv-barcode"
+                      :style="{ '--text-family': fontFamily(widget.font) }"
+                      :viewBox="`0 0 ${Math.max(1, widget.w)} ${Math.max(1, widget.h)}`"
+                      preserveAspectRatio="none"
+                    >
+                      <rect
+                        x="0"
+                        y="0"
+                        :width="barcodeView(widget).w"
+                        :height="barcodeView(widget).h"
+                        :rx="barcodeView(widget).radius"
+                        :fill="barcodeView(widget).bgColor"
+                        :fill-opacity="barcodeView(widget).alpha / 255"
+                      />
+                      <rect
+                        v-for="(bar, barIndex) in barcodeView(widget).bars"
+                        :key="`barcode-bar-${barIndex}`"
+                        :x="bar.x"
+                        :y="bar.y"
+                        :width="bar.w"
+                        :height="bar.h"
+                        :fill="barcodeView(widget).barColor"
+                        :fill-opacity="barcodeView(widget).alpha / 255"
+                      />
+                      <text
+                        v-if="barcodeView(widget).textVisible"
+                        class="pv-barcode-text"
+                        :x="barcodeView(widget).textX"
+                        :y="barcodeView(widget).textY"
+                        dominant-baseline="text-before-edge"
+                        :font-size="barcodeView(widget).fontH"
+                        :fill="barcodeView(widget).barColor"
+                        :fill-opacity="barcodeView(widget).alpha / 255"
+                      >{{ barcodeView(widget).text }}</text>
+                    </svg>
+
+                    <svg
+                      v-else-if="widget.type === 'stepper'"
+                      class="pv-stepper"
+                      :style="{ '--text-family': fontFamily(widget.font) }"
+                      :viewBox="`0 0 ${Math.max(1, widget.w)} ${Math.max(1, widget.h)}`"
+                      preserveAspectRatio="none"
+                    >
+                      <defs>
+                        <clipPath :id="`stepper-left-${widget.id}`">
+                          <rect x="0" y="0" :width="stepperView(widget).btnW" :height="stepperView(widget).h" />
+                        </clipPath>
+                        <clipPath :id="`stepper-right-${widget.id}`">
+                          <rect :x="stepperView(widget).w - stepperView(widget).btnW" y="0" :width="stepperView(widget).btnW" :height="stepperView(widget).h" />
+                        </clipPath>
+                        <clipPath :id="`stepper-text-${widget.id}`">
+                          <rect
+                            :x="stepperView(widget).textClip.x"
+                            :y="stepperView(widget).textClip.y"
+                            :width="stepperView(widget).textClip.w"
+                            :height="stepperView(widget).textClip.h"
+                          />
+                        </clipPath>
+                      </defs>
+                      <rect
+                        x="0"
+                        y="0"
+                        :width="stepperView(widget).w"
+                        :height="stepperView(widget).h"
+                        :rx="stepperView(widget).radius"
+                        :fill="stepperView(widget).colors.bgColor"
+                      />
+                      <rect
+                        x="0"
+                        y="0"
+                        :width="stepperView(widget).btnW"
+                        :height="stepperView(widget).h"
+                        :rx="stepperView(widget).radius"
+                        :fill="stepperView(widget).colors.btnColor"
+                        :clip-path="`url(#stepper-left-${widget.id})`"
+                      />
+                      <rect
+                        :x="stepperView(widget).w - stepperView(widget).btnW"
+                        y="0"
+                        :width="stepperView(widget).btnW"
+                        :height="stepperView(widget).h"
+                        :rx="stepperView(widget).radius"
+                        :fill="stepperView(widget).colors.btnColor"
+                        :clip-path="`url(#stepper-right-${widget.id})`"
+                      />
+                      <rect
+                        :x="stepperView(widget).signs.left.hRect.x"
+                        :y="stepperView(widget).signs.left.hRect.y"
+                        :width="stepperView(widget).signs.left.hRect.w"
+                        :height="stepperView(widget).signs.left.hRect.h"
+                        :fill="stepperView(widget).signs.left.color"
+                      />
+                      <rect
+                        :x="stepperView(widget).signs.right.hRect.x"
+                        :y="stepperView(widget).signs.right.hRect.y"
+                        :width="stepperView(widget).signs.right.hRect.w"
+                        :height="stepperView(widget).signs.right.hRect.h"
+                        :fill="stepperView(widget).signs.right.color"
+                      />
+                      <rect
+                        v-if="stepperView(widget).signs.right.vRect"
+                        :x="stepperView(widget).signs.right.vRect.x"
+                        :y="stepperView(widget).signs.right.vRect.y"
+                        :width="stepperView(widget).signs.right.vRect.w"
+                        :height="stepperView(widget).signs.right.vRect.h"
+                        :fill="stepperView(widget).signs.right.color"
+                      />
+                      <text
+                        class="pv-stepper-text"
+                        :clip-path="`url(#stepper-text-${widget.id})`"
+                        :x="stepperView(widget).textX"
+                        :y="stepperView(widget).textY"
+                        dominant-baseline="text-before-edge"
+                        :font-size="stepperView(widget).fontH"
+                        :fill="stepperView(widget).colors.textColor"
+                      >{{ stepperView(widget).text }}</text>
+                      <rect
+                        v-if="stepperView(widget).border > 0"
+                        :x="stepperView(widget).border / 2"
+                        :y="stepperView(widget).border / 2"
+                        :width="stepperView(widget).w - stepperView(widget).border"
+                        :height="stepperView(widget).h - stepperView(widget).border"
+                        :rx="Math.max(0, stepperView(widget).radius - stepperView(widget).border / 2)"
+                        fill="none"
+                        :stroke="stepperView(widget).colors.borderColor"
+                        :stroke-width="stepperView(widget).border"
+                      />
+                    </svg>
+
+                    <svg
+                      v-else-if="widget.type === 'table'"
+                      class="pv-table"
+                      :style="{ '--text-family': fontFamily(widget.font) }"
+                      :viewBox="`0 0 ${Math.max(1, widget.w)} ${Math.max(1, widget.h)}`"
+                      preserveAspectRatio="none"
+                    >
+                      <defs>
+                        <clipPath :id="`table-inner-${widget.id}`">
+                          <rect
+                            :x="tableView(widget).inner.x"
+                            :y="tableView(widget).inner.y"
+                            :width="tableView(widget).inner.w"
+                            :height="tableView(widget).inner.h"
+                          />
+                        </clipPath>
+                        <clipPath
+                          v-for="cell in tableView(widget).cells"
+                          :key="`table-clip-${cell.index}`"
+                          :id="`table-cell-${widget.id}-${cell.index}`"
+                        >
+                          <rect
+                            :x="cell.clip.x"
+                            :y="cell.clip.y"
+                            :width="cell.clip.w"
+                            :height="cell.clip.h"
+                          />
+                        </clipPath>
+                      </defs>
+                      <rect
+                        x="0"
+                        y="0"
+                        :width="tableView(widget).w"
+                        :height="tableView(widget).h"
+                        :rx="tableView(widget).radius"
+                        :fill="tableView(widget).colors.bgColor"
+                        :fill-opacity="tableView(widget).alpha / 255"
+                      />
+                      <rect
+                        v-if="tableView(widget).border > 0"
+                        :x="tableView(widget).border / 2"
+                        :y="tableView(widget).border / 2"
+                        :width="tableView(widget).w - tableView(widget).border"
+                        :height="tableView(widget).h - tableView(widget).border"
+                        :rx="Math.max(0, tableView(widget).radius - tableView(widget).border / 2)"
+                        fill="none"
+                        :stroke="tableView(widget).colors.borderColor"
+                        :stroke-width="tableView(widget).border"
+                      />
+                      <g :clip-path="`url(#table-inner-${widget.id})`">
+                        <rect
+                          v-for="row in tableView(widget).rowBoxes"
+                          :key="`table-row-${row.row}`"
+                          :x="row.x"
+                          :y="row.y"
+                          :width="row.w"
+                          :height="row.h"
+                          :fill="row.selected ? tableView(widget).colors.selColor : (row.zebra ? tableView(widget).colors.zebraColor : tableView(widget).colors.bgColor)"
+                          :fill-opacity="tableView(widget).alpha / 255"
+                        />
+                        <rect
+                          v-if="tableView(widget).headerH > 0"
+                          :x="tableView(widget).inner.x"
+                          :y="tableView(widget).inner.y"
+                          :width="tableView(widget).inner.w"
+                          :height="tableView(widget).headerH"
+                          :fill="tableView(widget).colors.headerColor"
+                          :fill-opacity="tableView(widget).alpha / 255"
+                        />
+                        <rect
+                          v-for="(line, lineIndex) in tableView(widget).vLines"
+                          :key="`table-vline-${lineIndex}`"
+                          :x="line.x"
+                          :y="line.y"
+                          :width="line.w"
+                          :height="line.h"
+                          :fill="tableView(widget).colors.lineColor"
+                          :fill-opacity="tableView(widget).alpha / 255"
+                        />
+                        <rect
+                          v-for="(line, lineIndex) in tableView(widget).hLines"
+                          :key="`table-hline-${lineIndex}`"
+                          :x="line.x"
+                          :y="line.y"
+                          :width="line.w"
+                          :height="line.h"
+                          :fill="tableView(widget).colors.lineColor"
+                          :fill-opacity="tableView(widget).alpha / 255"
+                        />
+                        <text
+                          v-for="cell in tableView(widget).cells"
+                          :key="`table-cell-${cell.index}`"
+                          class="pv-table-text"
+                          :clip-path="`url(#table-cell-${widget.id}-${cell.index})`"
+                          :x="cell.x"
+                          :y="cell.y"
+                          dominant-baseline="text-before-edge"
+                          :font-size="tableView(widget).fontH"
+                          :fill="cell.color"
+                          :fill-opacity="tableView(widget).alpha / 255"
+                        >{{ cell.text }}</text>
+                        <rect
+                          v-if="tableView(widget).scrollbar"
+                          :x="tableView(widget).scrollbar.x"
+                          :y="tableView(widget).scrollbar.y"
+                          :width="tableView(widget).scrollbar.w"
+                          :height="tableView(widget).scrollbar.h"
+                          :rx="tableView(widget).scrollbar.radius"
+                          :fill="tableView(widget).colors.scrollColor"
+                          fill-opacity="0.5"
+                        />
+                      </g>
+                    </svg>
+
+                    <svg
+                      v-else-if="widget.type === 'dropdown'"
+                      class="pv-dropdown"
+                      :style="{
+                        '--text-family': fontFamily(widget.font),
+                        width: dropdownView(widget).w + 'px',
+                        height: Math.max(widget.h, dropdownView(widget).expandedH) + 'px',
+                      }"
+                      :viewBox="`0 0 ${dropdownView(widget).w} ${Math.max(widget.h, dropdownView(widget).expandedH)}`"
+                      preserveAspectRatio="none"
+                    >
+                      <defs>
+                        <clipPath :id="`dropdown-header-${widget.id}`">
+                          <rect x="0" y="0" :width="dropdownView(widget).w" :height="dropdownView(widget).optionH" />
+                        </clipPath>
+                        <clipPath :id="`dropdown-list-${widget.id}`">
+                          <rect
+                            x="0"
+                            :y="dropdownView(widget).list.y1"
+                            :width="dropdownView(widget).list.w"
+                            :height="dropdownView(widget).list.h"
+                          />
+                        </clipPath>
+                        <template v-for="row in dropdownView(widget).rows" :key="`dropdown-hl-clip-${row.index}`">
+                          <clipPath v-if="row.highlight" :id="`dropdown-highlight-${widget.id}-${row.index}`">
+                            <rect
+                              :x="row.highlight.clip.x1"
+                              :y="row.highlight.clip.y1"
+                              :width="row.highlight.clip.x2 - row.highlight.clip.x1 + 1"
+                              :height="row.highlight.clip.y2 - row.highlight.clip.y1 + 1"
+                            />
+                          </clipPath>
+                        </template>
+                      </defs>
+                      <rect
+                        x="0"
+                        y="0"
+                        :width="dropdownView(widget).w"
+                        :height="dropdownView(widget).optionH"
+                        :rx="dropdownView(widget).radius"
+                        :fill="dropdownView(widget).colors.bgColor"
+                        :fill-opacity="dropdownView(widget).alpha / 255"
+                      />
+                      <rect
+                        v-if="dropdownView(widget).border > 0"
+                        :x="dropdownView(widget).border / 2"
+                        :y="dropdownView(widget).border / 2"
+                        :width="dropdownView(widget).w - dropdownView(widget).border"
+                        :height="dropdownView(widget).optionH - dropdownView(widget).border"
+                        :rx="Math.max(0, dropdownView(widget).radius - dropdownView(widget).border / 2)"
+                        fill="none"
+                        :stroke="dropdownView(widget).colors.borderColor"
+                        :stroke-width="dropdownView(widget).border"
+                        :stroke-opacity="dropdownView(widget).alpha / 255"
+                      />
+                      <text
+                        v-if="dropdownView(widget).headerText"
+                        class="pv-dropdown-text"
+                        :clip-path="`url(#dropdown-header-${widget.id})`"
+                        :x="dropdownView(widget).headerText.x"
+                        :y="dropdownView(widget).headerText.y"
+                        dominant-baseline="text-before-edge"
+                        :font-size="dropdownView(widget).fontH"
+                        :fill="dropdownView(widget).colors.textColor"
+                        :fill-opacity="dropdownView(widget).alpha / 255"
+                      >{{ dropdownView(widget).headerText.text }}</text>
+                      <path
+                        v-if="dropdownView(widget).chevron"
+                        :d="dropdownView(widget).chevron.path"
+                        fill="none"
+                        :stroke="dropdownView(widget).colors.textColor"
+                        :stroke-width="dropdownView(widget).chevron.lineWidth"
+                        :stroke-opacity="dropdownView(widget).alpha / 255"
+                        :clip-path="`url(#dropdown-header-${widget.id})`"
+                      />
+                      <g v-if="dropdownView(widget).isOpen && dropdownView(widget).visibleItems > 0">
+                        <rect
+                          :x="dropdownView(widget).list.x"
+                          :y="dropdownView(widget).list.y1"
+                          :width="dropdownView(widget).list.w"
+                          :height="dropdownView(widget).list.h"
+                          :rx="dropdownView(widget).radius"
+                          :fill="dropdownView(widget).colors.bgColor"
+                          :fill-opacity="dropdownView(widget).alpha / 255"
+                        />
+                        <rect
+                          v-if="dropdownView(widget).border > 0"
+                          :x="dropdownView(widget).border / 2"
+                          :y="dropdownView(widget).list.y1 + dropdownView(widget).border / 2"
+                          :width="dropdownView(widget).w - dropdownView(widget).border"
+                          :height="dropdownView(widget).list.h - dropdownView(widget).border"
+                          :rx="Math.max(0, dropdownView(widget).radius - dropdownView(widget).border / 2)"
+                          fill="none"
+                          :stroke="dropdownView(widget).colors.borderColor"
+                          :stroke-width="dropdownView(widget).border"
+                          :stroke-opacity="dropdownView(widget).alpha / 255"
+                        />
+                        <template v-for="row in dropdownView(widget).rows" :key="`dropdown-row-${row.index}`">
+                          <rect
+                            v-if="row.highlight"
+                            :clip-path="`url(#dropdown-highlight-${widget.id}-${row.index})`"
+                            :x="row.highlight.rect.x1"
+                            :y="row.highlight.rect.y1"
+                            :width="row.highlight.rect.x2 - row.highlight.rect.x1 + 1"
+                            :height="row.highlight.rect.y2 - row.highlight.rect.y1 + 1"
+                            :rx="row.highlight.radius"
+                            :fill="dropdownView(widget).colors.selColor"
+                            :fill-opacity="dropdownView(widget).alpha / 255"
+                          />
+                          <text
+                            class="pv-dropdown-text"
+                            :clip-path="`url(#dropdown-list-${widget.id})`"
+                            :x="row.x"
+                            :y="row.y"
+                            dominant-baseline="text-before-edge"
+                            :font-size="dropdownView(widget).fontH"
+                            :fill="dropdownView(widget).colors.textColor"
+                            :fill-opacity="dropdownView(widget).alpha / 255"
+                          >{{ row.text }}</text>
+                        </template>
+                        <rect
+                          v-if="dropdownView(widget).scrollbar"
+                          :x="dropdownView(widget).scrollbar.x"
+                          :y="dropdownView(widget).scrollbar.y"
+                          :width="dropdownView(widget).scrollbar.w"
+                          :height="dropdownView(widget).scrollbar.h"
+                          :rx="dropdownView(widget).scrollbar.radius"
+                          :fill="dropdownView(widget).colors.scrollColor"
+                          :fill-opacity="dropdownView(widget).scrollbar.alpha / 255"
+                        />
+                      </g>
+                    </svg>
+
+                    <svg
+                      v-else-if="widget.type === 'tabview'"
+                      class="pv-tabview"
+                      :style="{ '--text-family': fontFamily(widget.font) }"
+                      :viewBox="`0 0 ${tabviewView(widget).w} ${tabviewView(widget).h}`"
+                      preserveAspectRatio="none"
+                    >
+                      <!-- 1. sgl_draw_rect()：背景填充 + 外边框 -->
+                      <rect
+                        :x="tabviewView(widget).bg.x"
+                        :y="tabviewView(widget).bg.y"
+                        :width="tabviewView(widget).bg.w"
+                        :height="tabviewView(widget).bg.h"
+                        :rx="tabviewView(widget).bg.radius"
+                        :fill="tabviewView(widget).colors.bgColor"
+                        :fill-opacity="tabviewView(widget).alpha / 255"
+                      />
+                      <rect
+                        v-if="tabviewView(widget).frame.width > 0"
+                        :x="tabviewView(widget).frame.x"
+                        :y="tabviewView(widget).frame.y"
+                        :width="tabviewView(widget).frame.w"
+                        :height="tabviewView(widget).frame.h"
+                        :rx="Math.max(0, tabviewView(widget).frame.radius - tabviewView(widget).frame.width / 2)"
+                        fill="none"
+                        :stroke="tabviewView(widget).colors.borderColor"
+                        :stroke-width="tabviewView(widget).frame.width"
+                        :stroke-opacity="tabviewView(widget).alpha / 255"
+                      />
+                      <!-- 2. 逐页签：竖向分隔线、当前页指示条、居中标题（裁剪区是 obj->area） -->
+                      <template v-for="cell in tabviewView(widget).cells" :key="`tabview-cell-${cell.index}`">
+                        <rect
+                          v-if="cell.separator"
+                          :x="cell.separator.x"
+                          :y="cell.separator.y"
+                          :width="cell.separator.w"
+                          :height="cell.separator.h"
+                          :fill="tabviewView(widget).colors.borderColor"
+                          :fill-opacity="tabviewView(widget).alpha / 255"
+                        />
+                        <rect
+                          v-if="cell.indicator"
+                          :x="cell.indicator.x"
+                          :y="cell.indicator.y"
+                          :width="cell.indicator.w"
+                          :height="cell.indicator.h"
+                          :fill="tabviewView(widget).colors.textActiveColor"
+                          :fill-opacity="tabviewView(widget).alpha / 255"
+                        />
+                        <text
+                          class="pv-tabview-text"
+                          :x="cell.textX"
+                          :y="cell.textY"
+                          dominant-baseline="text-before-edge"
+                          :font-size="tabviewView(widget).fontH"
+                          :fill="cell.active ? tabviewView(widget).colors.textActiveColor : tabviewView(widget).colors.textColor"
+                          :fill-opacity="tabviewView(widget).alpha / 255"
+                        >{{ cell.text }}</text>
+                        <!-- 点击页签切换当前页（只影响设计器画布显示，与运行时点击一致） -->
+                        <rect
+                          class="pv-tabview-hit"
+                          :x="cell.x1"
+                          :y="cell.y1"
+                          :width="cell.w"
+                          :height="cell.h"
+                          fill="transparent"
+                          @click.stop="onTabviewCellClick(widget, cell.index)"
+                        />
+                      </template>
+                      <!-- 3. 标签栏底部基线 -->
+                      <rect
+                        v-if="tabviewView(widget).baseline"
+                        :x="tabviewView(widget).baseline.x"
+                        :y="tabviewView(widget).baseline.y"
+                        :width="tabviewView(widget).baseline.w"
+                        :height="tabviewView(widget).baseline.h"
+                        :fill="tabviewView(widget).colors.borderColor"
+                        :fill-opacity="tabviewView(widget).alpha / 255"
+                      />
+                    </svg>
 
                     <div v-else-if="widget.type === 'switch'" class="pv-switch">
                       <div class="pv-switch-body" :style="switchBodyStyle(widget)"></div>
@@ -3239,6 +4681,22 @@ watch(
                     <label class="ds-label">名称</label>
                     <input class="ds-input" type="text" :value="selectedWidget.name" @input="onFieldInput({ key: 'name', type: 'text' }, $event)" />
                   </div>
+                  <div class="ds-row">
+                    <label class="ds-label">父控件</label>
+                    <div class="ds-parent-pick">
+                      <select class="ds-input" :value="selectedWidget.parentId || ''" @change="onParentWidgetChange">
+                        <option value="">屏幕（无）</option>
+                        <option v-for="option in parentWidgetOptions" :key="option.value" :value="option.value">{{ option.label }}</option>
+                      </select>
+                      <button
+                        class="ds-mini-btn"
+                        :class="{ active: parentPickMode }"
+                        :title="parentPickMode ? '取消拾取 (Esc)' : '在画布上直接点选父控件'"
+                        @click="toggleParentPick"
+                      >{{ parentPickMode ? '取消' : '拾取' }}</button>
+                    </div>
+                  </div>
+                  <p class="ds-hint-text">父控件在导出时作为 create() 的 parent；可点「拾取」后直接在画布上点选。手动选择后不会再随位置自动改挂标签页。</p>
                 </div>
               </details>
 
@@ -3253,11 +4711,35 @@ watch(
                 </div>
               </details>
 
+              <details v-if="selectedTabviewParent" class="ds-group" open>
+                <summary>所属标签页</summary>
+                <div class="ds-group-body">
+                  <div class="ds-row">
+                    <label class="ds-label">父控件</label>
+                    <span class="ds-value">{{ selectedTabviewParent.name }}</span>
+                  </div>
+                  <div class="ds-row">
+                    <label class="ds-label">所在页</label>
+                    <select class="ds-input" :value="selectedWidget.parentPage || 0" @change="onParentPageChange">
+                      <option v-for="(title, index) in selectedTabviewPages" :key="index" :value="index">
+                        {{ index + 1 }}. {{ title || '（空标题）' }}
+                      </option>
+                    </select>
+                  </div>
+                  <p class="ds-hint-text">控件只在这一页显示；画布会跟随标签页的「当前页」切换显示，导出时挂到对应页面对象下。</p>
+                </div>
+              </details>
+
               <details class="ds-group" open>
                 <summary>{{ isIconSelection ? '图标（Label）' : selectedDef.name }} 参数</summary>
                 <div class="ds-group-body">
-                  <div v-for="field in (isIconSelection ? [] : selectedDef.fields)" :key="field.key" class="ds-row">
-                    <label class="ds-label">{{ field.label }}</label>
+                  <div
+                    v-for="field in (isIconSelection ? [] : selectedDef.fields)"
+                    :key="field.key"
+                    class="ds-row"
+                    :class="{ 'ds-row-full': field.type === 'menuPages' || field.type === 'tableCells' }"
+                  >
+                    <label v-if="field.type !== 'menuPages' && field.type !== 'tableCells'" class="ds-label">{{ field.label }}</label>
 
                     <input
                       v-if="field.type === 'number'"
@@ -3313,11 +4795,136 @@ watch(
                       <input type="checkbox" :checked="selectedWidget[field.key]" @change="onFieldInput(field, $event)" />
                       <span>{{ selectedWidget[field.key] ? '已启用' : '未启用' }}</span>
                     </label>
+
+                    <div v-else-if="field.type === 'menuPages'" class="ds-menu-pages">
+                      <div v-for="(page, pageIndex) in menuPages(selectedWidget)" :key="page.id || pageIndex" class="ds-menu-page">
+                        <div class="ds-menu-page-head">
+                          <span class="ds-menu-page-tag">{{ pageIndex === 0 ? '根页面' : `子页面 ${pageIndex}` }}</span>
+                          <input class="ds-input" type="text" :value="page.title" placeholder="页面标题" @input="onMenuPageTitleInput(pageIndex, $event)" />
+                          <button v-if="pageIndex > 0" class="ds-mini-btn" title="删除该页面" @click="removeMenuPage(pageIndex)">删除</button>
+                        </div>
+                        <div v-for="(item, itemIndex) in page.items" :key="itemIndex" class="ds-menu-item-row">
+                          <input class="ds-input ds-menu-item-text" type="text" :value="item.text" placeholder="菜单项文字" @input="onMenuItemInput(pageIndex, itemIndex, $event)" />
+                          <select class="ds-input ds-menu-item-type" :value="item.type" @change="onMenuItemType(pageIndex, itemIndex, $event)">
+                            <option value="action">动作</option>
+                            <option value="submenu">子菜单</option>
+                          </select>
+                          <button
+                            class="ds-mini-btn ds-menu-icon-btn"
+                            :title="item.iconId ? '更换图标' : '添加图标'"
+                            :disabled="menuIconBusy"
+                            @click="chooseMenuItemIcon(pageIndex, itemIndex)"
+                          ><img v-if="item.iconId && menuIconUrls[item.iconId]" :src="menuIconUrls[item.iconId]" alt="" /><svg v-else viewBox="0 0 512 512" aria-hidden="true"><path fill="currentColor" d="M464 64H48C21.49 64 0 85.49 0 112v288c0 26.51 21.49 48 48 48h416c26.51 0 48-21.49 48-48V112c0-26.51-21.49-48-48-48zm-6 336H54a6 6 0 0 1-6-6V118a6 6 0 0 1 6-6h404a6 6 0 0 1 6 6v276a6 6 0 0 1-6 6zM128 160c0-17.67 14.33-32 32-32s32 14.33 32 32-14.33 32-32 32-32-14.33-32-32zm320 192H64l96-112 60 70 60-70 72 84 32-36 64 64z" /></svg></button>
+                          <button v-if="item.iconId" class="ds-mini-btn" title="清除图标" @click="clearMenuItemIcon(pageIndex, itemIndex)">清空</button>
+                          <button class="ds-mini-btn" title="删除菜单项" @click="removeMenuItem(pageIndex, itemIndex)">×</button>
+                          <select
+                            v-if="item.type === 'submenu'"
+                            class="ds-input ds-menu-item-target"
+                            :value="item.target"
+                            @change="onMenuSubmenuTarget(pageIndex, itemIndex, $event)"
+                          >
+                            <option v-for="option in menuTargetOptions(selectedWidget, page.id)" :key="option.value" :value="option.value">{{ option.label }}</option>
+                          </select>
+                        </div>
+                        <button class="ds-mini-btn" @click="addMenuItem(pageIndex)">+ 菜单项</button>
+                      </div>
+                      <button v-if="menuPages(selectedWidget).length < MENU_MAX_PAGES" class="ds-mini-btn" @click="addMenuPage">+ 子页面</button>
+                      <p class="ds-hint-text">画布与仿真首帧显示根页面；点击带箭头的条目进入子页面。最多 {{ MENU_MAX_PAGES }} 层（含根页面）。</p>
+                    </div>
+
+                    <div v-else-if="field.type === 'tableCells'" class="ds-table-cells">
+                      <div class="ds-table-toolbar">
+                        <span>列数 {{ tableEditorData(selectedWidget).cols }} / {{ TABLE_COL_MAX }}</span>
+                        <button class="ds-mini-btn" title="减少一列" :disabled="tableEditorData(selectedWidget).cols <= 1" @click="changeTableCols(-1)">− 列</button>
+                        <button class="ds-mini-btn" title="增加一列" :disabled="tableEditorData(selectedWidget).cols >= TABLE_COL_MAX" @click="changeTableCols(1)">+ 列</button>
+                        <button class="ds-mini-btn" @click="addTableRow">+ 行</button>
+                      </div>
+                      <div v-for="(row, rowIndex) in tableEditorData(selectedWidget).cells" :key="rowIndex" class="ds-table-row">
+                        <input
+                          v-for="(text, colIndex) in row"
+                          :key="colIndex"
+                          class="ds-input ds-table-cell"
+                          type="text"
+                          :value="text"
+                          :placeholder="`R${rowIndex + 1}C${colIndex + 1}`"
+                          @input="onTableCellInput(rowIndex, colIndex, $event)"
+                        />
+                        <button class="ds-mini-btn" title="删除该行" @click="removeTableRow(rowIndex)">×</button>
+                      </div>
+                      <div class="ds-table-col-config">
+                        <div v-for="(width, colIndex) in tableEditorData(selectedWidget).colWidths" :key="colIndex" class="ds-table-col-item">
+                          <span>列{{ colIndex + 1 }}</span>
+                          <input
+                            class="ds-input"
+                            type="number"
+                            min="0"
+                            title="列宽（0=自动分配）"
+                            :value="width"
+                            @input="onTableColWidth(colIndex, $event)"
+                          />
+                          <select class="ds-input" :value="tableEditorData(selectedWidget).colAligns[colIndex]" @change="onTableColAlign(colIndex, $event)">
+                            <option v-for="option in TABLE_ALIGN_OPTIONS" :key="option.value" :value="option.value">{{ option.label }}</option>
+                          </select>
+                        </div>
+                      </div>
+                      <p class="ds-hint-text">首行可作表头；列宽为 0 时按 SGL 规则平分剩余宽度，超宽文字按单元格裁剪。内置点阵字只含 ASCII，中文请用本地字体。</p>
+                    </div>
                   </div>
 
                   <p v-if="selectedWidget.type === 'switch'" class="ds-hint-text">
                     滑块间距可正可负：正值让内部滑块缩小，负值让外框缩小、滑块超出外框；
                     绝对值必须小于控件高度的一半（当前允许 ±{{ switchMaxMargin(selectedWidget.h) }}）。
+                  </p>
+
+                  <p v-if="selectedWidget.type === 'scope'" class="ds-hint-text">
+                    每通道采样缓冲区长度自动等于绘图区宽度（当前 {{ scopeGeometry(selectedWidget).cap }} px）。
+                    「预览波形」用于静态展示，导出 C 时会预填充同一套整数波形，仿真首帧与画布一致；
+                    运行时调用 sgl_scope_append_data() 写入真实采样值即可滚动刷新。
+                  </p>
+
+                  <p v-if="selectedWidget.type === 'barcode'" class="ds-hint-text">
+                    采用 Code 128 编码，载荷最多 48 字节且必须是 ASCII 32..127；「自动」对偶数位纯数字使用更紧凑的 Code 128 C。
+                    模块宽度为 0 时按控件宽度自适应并受「自动模块上限」限制，放不下时逐像素收窄；静区按「模块」计数，两侧各留一份。
+                    内置点阵字只含 ASCII，若可读文字用中文请在字体里选择已导入的本地字体。
+                  </p>
+
+                  <p v-if="selectedWidget.type === 'menu'" class="ds-hint-text">
+                    卡片背景/边框留空时按 SGL 默认规则由标题栏色与列表色混色得到；画布首帧固定选中第一项，
+                    与 sgl_menu_create() 的初始状态一致。导出 C 会生成 sgl_menu_def_t 页面表及子菜单引用。
+                    内置点阵字只含 ASCII，若菜单项用中文请在「字体」里选择已导入的本地字体。
+                    每个菜单项可单独添加图标：图片按「图标转换」栏的 ARGB8565 格式转换，等比缩放到卡片可用高度，
+                    图标数据与页面表一起随设计稿保存并导出到生成的 C 代码。
+                  </p>
+
+                  <p v-if="selectedWidget.type === 'calendar'" class="ds-hint-text">
+                    画布与仿真首帧显示「显示年份 / 月份」并选中指定日期；「今天」用圆环标记，仅在启用时下发。
+                    星期首列固定为周一（由 SGL 编译期宏 SGL_CALENDAR_WEEK_START 决定，设计器不提供该选项）。
+                    左/右箭头可翻月、点击日期可改选，运行时用 sgl_calendar_get_date() 读取结果。
+                  </p>
+
+                  <p v-if="selectedWidget.type === 'table'" class="ds-hint-text">
+                    画布按 sgl_table_construct_cb() 复刻首帧：表头固定、奇数行斑马纹、选中行高亮与滚动条位置都由选中行推导。
+                    导出 C 会生成行主序静态字符串数组与逐列宽度/对齐设置；运行时可改用 sgl_table_set_cell_cb() 提供动态数据。
+                  </p>
+
+                  <p v-if="selectedWidget.type === 'stepper'" class="ds-hint-text">
+                    数值按定点整数保存：真实值 = 当前值 / 10^小数位，范围与步长同样按定点填写（例如 2.5 且 1 位小数时填 25）。
+                    「到达边界后循环」对应 sgl_stepper_set_wrap()，关闭时到达边界的按钮与符号会自动置灰；画布固定显示未按下状态。
+                    内置点阵字只含 ASCII 数字、负号和小数点；本地字体字符集会自动包含当前显示值。
+                  </p>
+
+                  <p v-if="selectedWidget.type === 'dropdown'" class="ds-hint-text">
+                    选项每行一项，生成静态字符串交给 sgl_dropdown_set_option_static()；单行按底层 text_buf[128] 以字节截断。
+                    新建时默认收起；勾选「首帧展开列表」对应 sgl_dropdown_set_open()，展开时控件高度临时撑到标题栏 + 可见行数，画布与仿真首帧一致。
+                    运行时可点击标题栏展开/收起；内置点阵字只含 ASCII，中文选项请选择已导入的本地字体。
+                  </p>
+
+                  <p v-if="selectedWidget.type === 'tabview'" class="ds-hint-text">
+                    标签每行一个，最多 {{ TABVIEW_TAB_MAX }} 页；「当前页」从 0 起，越界时底层 sgl_tabview_set_active() 会忽略并停在第 0 页。
+                    「栏高」填 0 时按字体高度 + 12 自动计算；页签等分标签栏、标题居中，底层按整个控件区域裁剪文字，标题过长会溢出到相邻页签。
+                    底层静态首帧只画背景、边框、分隔线、选中指示条与文字，sgl_tabview_set_tab_color() / set_bar_color() 等按钮底色不影响首帧，设计器不导出。
+                    「选中文字色」同时也是指示条颜色，默认值与边框同为黑色，想突出选中态可改成其它颜色。
+                    导出的每个页面是空容器，运行时用 sgl_tabview_get_page() 取回页面对象再添加子控件；内置点阵字只含 ASCII，中文标题请选择本地字体。
                   </p>
 
                   <template v-if="isIconSelection">
@@ -4172,6 +5779,195 @@ watch(
   background: transparent;
   clip-path: polygon(50% 50%, 100% 0, 100% 100%, 0 100%, 0 0, 50% 0);
 }
+.ico-scope {
+  width: 20px;
+  height: 14px;
+  background-color: #0d1a12;
+  border-color: #64a86d;
+  background-image:
+    repeating-linear-gradient(0deg, transparent 0 3px, rgba(120, 170, 130, 0.32) 3px 4px),
+    repeating-linear-gradient(90deg, transparent 0 3px, rgba(120, 170, 130, 0.32) 3px 4px);
+}
+.ico-scope::after {
+  content: "";
+  position: absolute;
+  left: 1px;
+  right: 1px;
+  top: 1px;
+  bottom: 1px;
+  background: #4caf50;
+  clip-path: polygon(
+    0 62%, 16% 62%, 22% 22%, 32% 82%, 42% 22%, 52% 82%, 62% 22%, 68% 62%, 100% 62%,
+    100% 72%, 68% 72%, 62% 32%, 52% 92%, 42% 32%, 32% 92%, 22% 32%, 16% 72%, 0 72%
+  );
+}
+.ico-barcode {
+  width: 18px;
+  height: 16px;
+  background-color: #e8eef5;
+  border-color: #7aa8d6;
+  overflow: hidden;
+}
+.ico-barcode::after {
+  content: "";
+  position: absolute;
+  left: 2px;
+  right: 2px;
+  top: 2px;
+  bottom: 2px;
+  background: repeating-linear-gradient(
+    90deg,
+    #1b1f24 0 1px, transparent 1px 2px,
+    #1b1f24 2px 4px, transparent 4px 5px,
+    #1b1f24 5px 6px, transparent 6px 8px
+  );
+}
+.ico-menu {
+  width: 18px;
+  height: 16px;
+  background-color: #155ea0;
+  border-color: #7aa8d6;
+  background-image: linear-gradient(to bottom, transparent 0 4px, #e8eef5 4px 5px, transparent 5px);
+}
+.ico-menu::after {
+  content: "";
+  position: absolute;
+  left: 2px;
+  right: 2px;
+  top: 6px;
+  bottom: 2px;
+  background: linear-gradient(to bottom,
+    #cbd8e6 0 1px, transparent 1px 3px,
+    #cbd8e6 3px 4px, transparent 4px 6px,
+    #cbd8e6 6px 7px);
+}
+.ico-calendar {
+  width: 16px;
+  height: 16px;
+  background-color: #e8eef5;
+  border-color: #7aa8d6;
+  background-image: linear-gradient(to bottom, #155ea0 0 4px, transparent 4px);
+}
+.ico-calendar::after {
+  content: "";
+  position: absolute;
+  inset: 2px;
+  top: 5px;
+  background-image:
+    linear-gradient(to right, #7d9fc2 0 1px, transparent 1px),
+    linear-gradient(to bottom, #7d9fc2 0 1px, transparent 1px);
+  background-size: 4px 4px;
+  opacity: 0.75;
+}
+.ico-table {
+  width: 18px;
+  height: 16px;
+  background-color: #e8eef5;
+  border-color: #7aa8d6;
+  background-image: linear-gradient(to bottom, #155ea0 0 4px, transparent 4px);
+}
+.ico-table::after {
+  content: "";
+  position: absolute;
+  inset: 2px;
+  top: 5px;
+  border: 1px solid #7d9fc2;
+  background-image:
+    linear-gradient(to right, #7d9fc2 0 1px, transparent 1px),
+    linear-gradient(to bottom, #7d9fc2 0 1px, transparent 1px);
+  background-size: 6px 4px;
+  opacity: 0.75;
+}
+.ico-stepper {
+  width: 22px;
+  height: 14px;
+  background-color: #2e3440;
+  border-color: #7aa8d6;
+  background-image: linear-gradient(90deg, #3a4252 0 7px, transparent 7px 15px, #3a4252 15px 100%);
+}
+.ico-stepper::before,
+.ico-stepper::after {
+  position: absolute;
+  top: 0;
+  width: 7px;
+  height: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #d2dae8;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+}
+.ico-stepper::before {
+  content: "-";
+  left: 0;
+}
+.ico-stepper::after {
+  content: "+";
+  right: 0;
+}
+/* 下拉框磁贴：标题栏 + 右侧 V 形箭头 + 下方展开的两行选项 */
+.ico-dropdown {
+  width: 22px;
+  height: 16px;
+  background-color: #2e3440;
+  border-color: #7aa8d6;
+  overflow: hidden;
+}
+.ico-dropdown::before {
+  content: "";
+  position: absolute;
+  right: 2px;
+  top: 4px;
+  width: 5px;
+  height: 5px;
+  border-right: 1px solid #d2dae8;
+  border-bottom: 1px solid #d2dae8;
+  transform: rotate(45deg);
+}
+.ico-dropdown::after {
+  content: "";
+  position: absolute;
+  left: 1px;
+  right: 1px;
+  top: 10px;
+  height: 5px;
+  background: linear-gradient(to bottom,
+    #4a6f95 0 2px, transparent 2px 3px,
+    #3a4252 3px 5px);
+  border-top: 1px solid #7aa8d6;
+}
+/* 标签页磁贴：顶部三个等分页签 + 首个页签底部的选中指示条 */
+.ico-tabview {
+  width: 22px;
+  height: 16px;
+  background-color: #2e3440;
+  border-color: #7aa8d6;
+}
+.ico-tabview::before {
+  content: "";
+  position: absolute;
+  left: 1px;
+  top: 1px;
+  right: 1px;
+  height: 5px;
+  background-color: #3a4252;
+  background-image: linear-gradient(to right,
+    transparent 0 6px, #7aa8d6 6px 7px,
+    transparent 7px 13px, #7aa8d6 13px 14px,
+    transparent 14px 100%);
+  border-bottom: 1px solid #7aa8d6;
+}
+.ico-tabview::after {
+  content: "";
+  position: absolute;
+  left: 1px;
+  top: 5px;
+  width: 6px;
+  height: 2px;
+  background: #40c4ff;
+}
 .ico-icon {
   border: none;
   background: transparent;
@@ -4314,6 +6110,12 @@ watch(
   overflow: hidden;
   display: flex;
 }
+/* SGL 展开时 obj->coords.y2 被拉长，列表会越出 set_size() 的原始高度。
+   画布必须解除裁剪，才能与仿真首帧显示同一片展开区域。 */
+.ds-widget-inner-dropdown {
+  overflow: visible;
+  display: block;
+}
 .pv-label,
 .pv-button,
 .pv-textbox,
@@ -4433,6 +6235,96 @@ watch(
   left: 0;
   top: 0;
   height: 100%;
+}
+/* 波形图：1px 网格与逐列竖直波形段都按 SGL 的像素网格画，关闭抗锯齿 */
+.pv-scope {
+  width: 100%;
+  height: 100%;
+  display: block;
+  shape-rendering: crispEdges;
+}
+/* 条形码：条带按 SGL 的窄模块网格绘制，关闭抗锯齿避免扫描边缘变灰 */
+.pv-barcode {
+  width: 100%;
+  height: 100%;
+  display: block;
+  shape-rendering: crispEdges;
+}
+.pv-barcode-text {
+  font-family: var(--text-family, Consolas, "Courier New", monospace) !important;
+  font-weight: 400;
+  white-space: pre;
+}
+/* 表格：背景、网格线与文字按 SGL 像素布局绘制，文字按单元格裁剪 */
+.pv-table {
+  width: 100%;
+  height: 100%;
+  display: block;
+  shape-rendering: crispEdges;
+}
+.pv-table-text {
+  font-family: var(--text-family, Consolas, "Courier New", monospace) !important;
+  font-weight: 400;
+  white-space: pre;
+}
+/* 下拉框：展开列表溢出 .ds-widget 的原始高度，SVG 绝对定位到 inner 左上角 */
+.pv-dropdown {
+  position: absolute;
+  left: 0;
+  top: 0;
+  display: block;
+  shape-rendering: crispEdges;
+  overflow: visible;
+}
+.pv-dropdown-text {
+  font-family: var(--text-family, Consolas, "Courier New", monospace) !important;
+  font-weight: 400;
+  white-space: pre;
+}
+/* 标签页：背景/分隔线/指示条/标题按 sgl_tabview_construct_cb() 的像素顺序绘制 */
+.pv-tabview {
+  width: 100%;
+  height: 100%;
+  display: block;
+  shape-rendering: crispEdges;
+}
+.pv-tabview-text {
+  font-family: var(--text-family, Consolas, "Courier New", monospace) !important;
+  font-weight: 400;
+  white-space: pre;
+}
+.pv-tabview-hit { cursor: pointer; }
+.pv-stepper,
+.pv-stepper-text {
+  shape-rendering: crispEdges;
+}
+.pv-stepper-text {
+  font-family: var(--text-family, Consolas, "Courier New", monospace) !important;
+  font-weight: 400;
+  white-space: pre;
+}
+/* 菜单：标题栏/卡片/箭头按 SGL 像素布局绘制，文字用设计器字体族 */
+.pv-menu {
+  width: 100%;
+  height: 100%;
+  display: block;
+  shape-rendering: crispEdges;
+}
+.pv-menu-text {
+  font-family: var(--text-family, Consolas, "Courier New", monospace) !important;
+  font-weight: 400;
+  white-space: pre;
+}
+.pv-calendar {
+  width: 100%;
+  height: 100%;
+  display: block;
+  shape-rendering: crispEdges;
+}
+.pv-calendar-text {
+  font-family: var(--text-family, Consolas, "Courier New", monospace) !important;
+  font-weight: 400;
+  white-space: pre;
 }
 .pv-switch {
   position: relative;
@@ -4624,6 +6516,28 @@ watch(
   background: #4a2c2c;
   border-color: #8a5050;
   color: #ffc0c0;
+}
+/* 父控件：下拉 + 画布拾取按钮 */
+.ds-parent-pick {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.ds-parent-pick .ds-input { flex: 1; min-width: 0; }
+.ds-parent-pick .ds-mini-btn { flex-shrink: 0; }
+.ds-mini-btn.active {
+  background: #24303b;
+  border-color: #4a9eff;
+  color: #8ec5ff;
+}
+/* 拾取父控件时的画布提示：十字光标 + 悬停控件虚线框 */
+.ds-canvas.ds-pick-parent,
+.ds-canvas.ds-pick-parent .ds-widget { cursor: crosshair; }
+.ds-canvas.ds-pick-parent .ds-widget:hover {
+  outline: 2px dashed #4a9eff;
+  outline-offset: 1px;
 }
 .ds-bottom-body {
   flex: 1;
@@ -5049,6 +6963,117 @@ watch(
   color: #7f7f7f;
   margin: 10px 2px 0;
 }
+/* 菜单页面编辑器放弃固定的 74px 标签列，占满检查器整行 */
+.ds-row-full {
+  align-items: flex-start;
+}
+.ds-row-full > .ds-menu-pages {
+  flex: 1;
+  min-width: 0;
+}
+.ds-menu-pages {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.ds-table-cells {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  width: 100%;
+}
+.ds-table-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  font-size: 11px;
+  color: #9aa4b2;
+}
+.ds-table-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.ds-table-cell {
+  min-width: 0;
+  flex: 1 1 0;
+}
+.ds-table-col-config {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  border-top: 1px solid #3a3a3a;
+  padding-top: 5px;
+}
+.ds-table-col-item {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  color: #9aa4b2;
+}
+.ds-table-col-item input {
+  width: 62px;
+}
+.ds-table-col-item select {
+  flex: 1;
+  min-width: 0;
+}
+.ds-menu-page {
+  border: 1px solid #3a3a3a;
+  border-radius: 4px;
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.ds-menu-page-head {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.ds-menu-page-tag {
+  font-size: 10px;
+  color: #9aa4b2;
+  white-space: nowrap;
+}
+.ds-menu-item-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 3px;
+}
+.ds-menu-item-row .ds-input {
+  min-width: 0;
+}
+.ds-menu-item-text {
+  flex: 1 1 100px;
+}
+.ds-menu-item-type {
+  width: 66px;
+  flex: none;
+}
+.ds-menu-item-target {
+  flex: 1 1 100%;
+  width: auto;
+}
+.ds-menu-icon-btn {
+  width: 21px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.ds-menu-icon-btn img,
+.ds-menu-icon-btn svg {
+  width: 14px;
+  height: 14px;
+  flex: none;
+}
+.ds-menu-icon-btn img {
+  object-fit: contain;
+}
 .ds-font-item {
   padding: 6px 8px;
   border-bottom: 1px solid #303030;
@@ -5346,6 +7371,88 @@ html:not(.dark) .ico-slider::after {
   box-shadow: 0 0 0 1px #a8b0ba;
 }
 html:not(.dark) .ico-bar { background: #e1e4e9; }
+html:not(.dark) .ico-scope {
+  background-color: #eaf3eb;
+  border-color: #57a05e;
+  background-image:
+    repeating-linear-gradient(0deg, transparent 0 3px, rgba(65, 115, 75, 0.28) 3px 4px),
+    repeating-linear-gradient(90deg, transparent 0 3px, rgba(65, 115, 75, 0.28) 3px 4px);
+}
+html:not(.dark) .ico-scope::after { background: #2e9e48; }
+html:not(.dark) .ico-barcode {
+  background-color: #ffffff;
+  border-color: #356392;
+}
+html:not(.dark) .ico-barcode::after { background: repeating-linear-gradient(
+  90deg,
+  #111820 0 1px, transparent 1px 2px,
+  #111820 2px 4px, transparent 4px 5px,
+  #111820 5px 6px, transparent 6px 8px
+); }
+html:not(.dark) .ico-menu {
+  background-color: #155ea0;
+  border-color: #356392;
+  background-image: linear-gradient(to bottom, transparent 0 4px, #ffffff 4px 5px, transparent 5px);
+}
+html:not(.dark) .ico-menu::after {
+  background: linear-gradient(to bottom,
+    #7d9fc2 0 1px, transparent 1px 3px,
+    #7d9fc2 3px 4px, transparent 4px 6px,
+    #7d9fc2 6px 7px);
+}
+html:not(.dark) .ico-calendar {
+  background-color: #ffffff;
+  border-color: #356392;
+  background-image: linear-gradient(to bottom, #155ea0 0 4px, transparent 4px);
+}
+html:not(.dark) .ds-menu-page { border-color: #cdd2d9; }
+html:not(.dark) .ds-menu-page-tag { color: #5a6472; }
+html:not(.dark) .ds-table-toolbar,
+html:not(.dark) .ds-table-col-item { color: #5a6472; }
+html:not(.dark) .ds-table-col-config { border-color: #cdd2d9; }
+html:not(.dark) .ico-table {
+  background-color: #ffffff;
+  border-color: #356392;
+  background-image: linear-gradient(to bottom, #155ea0 0 4px, transparent 4px);
+}
+html:not(.dark) .ico-stepper {
+  background-color: #ffffff;
+  border-color: #356392;
+  background-image: linear-gradient(90deg, #dfe6ee 0 7px, transparent 7px 15px, #dfe6ee 15px 100%);
+}
+html:not(.dark) .ico-stepper::before,
+html:not(.dark) .ico-stepper::after {
+  color: #155ea0;
+}
+html:not(.dark) .ico-dropdown {
+  background-color: #ffffff;
+  border-color: #356392;
+}
+html:not(.dark) .ico-dropdown::before {
+  border-right-color: #155ea0;
+  border-bottom-color: #155ea0;
+}
+html:not(.dark) .ico-dropdown::after {
+  background: linear-gradient(to bottom,
+    #d6e3f1 0 2px, transparent 2px 3px,
+    #eef2f7 3px 5px);
+  border-top-color: #356392;
+}
+html:not(.dark) .ico-tabview {
+  background-color: #ffffff;
+  border-color: #356392;
+}
+html:not(.dark) .ico-tabview::before {
+  background-color: #eef2f7;
+  background-image: linear-gradient(to right,
+    transparent 0 6px, #356392 6px 7px,
+    transparent 7px 13px, #356392 13px 14px,
+    transparent 14px 100%);
+  border-bottom-color: #356392;
+}
+html:not(.dark) .ico-tabview::after {
+  background: #155ea0;
+}
 html:not(.dark) .ico-screen {
   border-color: #57a05e;
   background: #e6f2e7;
